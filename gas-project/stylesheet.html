@@ -1,0 +1,1555 @@
+<style>
+/*
+ * stylesheet.html
+ * 役割: Webアプリのスタイル定義
+ *       index.html の include('stylesheet') 呼び出しでインクルードされる
+ *       ※このファイル内にスクリプトレット記法を書かないこと（インクルード時に誤解釈される恐れがあるため）
+ *
+ * デザイン参照: bolt-reference/dashboard.html
+ *   カラー変数・余白・角丸・バッジ配色は参照元をそのまま踏襲する
+ *
+ * T-13で参照元に追加した要素:
+ *   .view          SPAのビュー切替（activeなビューだけ表示）
+ *   .toast         google.script.run の成功/失敗フィードバック
+ *   .spinner       生成中のローディング表示
+ *   .skeleton      件数取得前のプレースホルダー
+ *   .error-banner  ステータス「エラー」件数の警告表示
+ *   .form-*        キーワード追加フォーム（T-15で使用）
+ *
+ * T-29〜T-31 で追加した要素:
+ *   .article-grid  記事一覧カードグリッド（T-29）
+ *   .article-card  記事カード（T-29）
+ *   .articles-empty 空状態（T-29）
+ *   .full-history-table 生成履歴テーブル（T-30）
+ *   .history-scroll 縦スクロール領域（T-30）
+ *   .settings-*    設定画面レイアウト（T-31）
+ */
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+:root {
+  --navy: #1a2744;
+  --navy-hover: #2d3d6b;
+  --bg: #f4f6fb;
+  --border: #e5e9f2;
+  --text: #1a2744;
+  --text-secondary: #6b7a9a;
+  --sidebar-w: 200px;
+  --status-pending: #6b7a9a;
+  --status-generating: #3b82f6;
+  --status-done: #10b981;
+  --status-posted: #6366f1;
+  --status-error: #ef4444;
+}
+
+body {
+  font-family: 'Hiragino Sans', 'Yu Gothic', 'Meiryo', sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  display: flex;
+  min-height: 100vh;
+  /* 想定外の横スクロールを防ぐ最終防衛線（広い要素は各自 .table-scroll 内でスクロールさせる） */
+  overflow-x: hidden;
+}
+
+/* ═══════════ Sidebar ═══════════ */
+.sidebar {
+  width: var(--sidebar-w);
+  background: var(--navy);
+  display: flex;
+  flex-direction: column;
+  position: fixed;
+  top: 0; left: 0;
+  height: 100vh;
+  z-index: 100;
+  transition: transform .3s;
+}
+
+.sidebar-logo {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 20px 18px;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 700;
+  border-bottom: 1px solid rgba(255,255,255,.08);
+}
+
+.logo-icon {
+  width: 28px; height: 28px;
+  background: rgba(255,255,255,.15);
+  border-radius: 6px;
+  display: flex; align-items: center; justify-content: center;
+  flex-shrink: 0;
+}
+
+.logo-icon svg { width: 16px; height: 16px; }
+
+.sidebar-nav { flex: 1; padding: 12px 0; }
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 18px;
+  color: rgba(255,255,255,.65);
+  font-size: 13.5px;
+  cursor: pointer;
+  transition: background .15s, color .15s;
+  text-decoration: none;
+  border: none;
+  background: none;
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
+}
+
+.nav-item:hover { background: var(--navy-hover); color: #fff; }
+.nav-item.active { background: var(--navy-hover); color: #fff; }
+.nav-item svg { width: 16px; height: 16px; flex-shrink: 0; }
+
+.sidebar-bottom {
+  padding: 14px;
+  border-top: 1px solid rgba(255,255,255,.08);
+}
+
+.api-status-box {
+  background: rgba(255,255,255,.06);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.api-status-title {
+  color: rgba(255,255,255,.5);
+  font-size: 10px;
+  margin-bottom: 7px;
+  letter-spacing: .04em;
+}
+
+.api-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 5px;
+  font-size: 12px;
+  color: rgba(255,255,255,.75);
+}
+
+.api-status-row:last-child { margin-bottom: 0; }
+
+.dot {
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: #10b981;
+  display: inline-block;
+}
+
+.status-ok {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: #10b981;
+  font-size: 11px;
+}
+
+/* 未確認・異常時の表示（T-14でJSがクラスを付け替える） */
+.status-ok.is-checking { color: rgba(255,255,255,.5); }
+.status-ok.is-checking .dot { background: rgba(255,255,255,.4); }
+.status-ok.is-ng { color: #f87171; }
+.status-ok.is-ng .dot { background: #f87171; }
+
+.sidebar-footer {
+  padding: 10px 14px 14px;
+  color: rgba(255,255,255,.3);
+  font-size: 10px;
+  text-align: center;
+}
+
+/* ═══════════ Main ═══════════ */
+.main {
+  margin-left: var(--sidebar-w);
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-width: 0;
+}
+
+/* ═══════════ Header ═══════════ */
+.header {
+  background: #fff;
+  border-bottom: 1px solid var(--border);
+  padding: 0 28px;
+  height: 58px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  position: sticky;
+  top: 0;
+  z-index: 50;
+}
+
+.header-title { font-size: 16px; font-weight: 700; color: var(--text); }
+.header-right { display: flex; align-items: center; gap: 14px; }
+
+.header-bell {
+  width: 36px; height: 36px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: center;
+  cursor: pointer;
+  color: var(--text-secondary);
+  transition: border-color .15s;
+  background: none;
+}
+
+.header-bell:hover { border-color: var(--navy); }
+
+.header-user {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  color: var(--text);
+}
+
+.avatar {
+  width: 32px; height: 32px;
+  border-radius: 50%;
+  background: var(--navy);
+  color: #fff;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+/* ═══════════ Content ═══════════ */
+.content { padding: 28px; flex: 1; }
+
+.page-title { font-size: 22px; font-weight: 700; color: var(--text); margin-bottom: 4px; }
+.page-subtitle { font-size: 13px; color: var(--text-secondary); margin-bottom: 24px; }
+
+/* SPAビュー切替: activeなビューだけ表示する（サーバー往復なしでタブを切り替えるため） */
+.view { display: none; }
+.view.active { display: block; }
+
+/* ═══════════ Status Cards ═══════════ */
+.status-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 16px;
+  margin-bottom: 24px;
+}
+
+.status-card {
+  background: #fff;
+  border-radius: 12px;
+  padding: 18px 20px;
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  transition: box-shadow .15s;
+}
+
+.status-card:hover { box-shadow: 0 4px 16px rgba(26,39,68,.08); }
+
+.status-icon {
+  width: 42px; height: 42px;
+  border-radius: 10px;
+  display: flex; align-items: center; justify-content: center;
+  flex-shrink: 0;
+}
+
+.status-icon.pending    { background: #f1f5f9; color: var(--status-pending); }
+.status-icon.generating { background: #eff6ff; color: var(--status-generating); }
+.status-icon.done       { background: #ecfdf5; color: var(--status-done); }
+.status-icon.posted     { background: #eef2ff; color: var(--status-posted); }
+
+.status-icon svg { width: 20px; height: 20px; }
+
+.status-label { font-size: 12px; color: var(--text-secondary); margin-bottom: 2px; }
+.status-count { font-size: 26px; font-weight: 700; line-height: 1.1; color: var(--text); }
+
+/* 単位（件）だけを小さくする。
+   数値側もスケルトン表示のため span で包んでいるので、
+   `.status-count span` ではなくクラス指定で限定する */
+.status-count .unit { font-size: 14px; font-weight: 500; color: var(--text-secondary); margin-left: 2px; }
+
+/* 件数取得前のプレースホルダー（数値が入るまでの空白を埋めてガタつきを防ぐ） */
+.skeleton {
+  display: inline-block;
+  width: 28px; height: 22px;
+  background: linear-gradient(90deg, #eef1f7 25%, #e2e7f0 50%, #eef1f7 75%);
+  background-size: 200% 100%;
+  border-radius: 4px;
+  animation: shimmer 1.2s infinite;
+  vertical-align: -2px;
+}
+
+@keyframes shimmer {
+  0%   { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+/* ═══════════ Error banner ═══════════ */
+/* ステータス「エラー」が1件以上のときだけ表示する */
+.error-banner {
+  display: none;
+  align-items: center;
+  gap: 10px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+  border-radius: 10px;
+  padding: 12px 16px;
+  font-size: 13px;
+  margin-bottom: 16px;
+}
+
+.error-banner.show { display: flex; }
+.error-banner svg { width: 18px; height: 18px; flex-shrink: 0; }
+
+/* ═══════════ Bottom grid ═══════════ */
+.bottom-grid {
+  display: grid;
+  grid-template-columns: 300px 1fr;
+  gap: 16px;
+}
+
+/* グリッド/フレックスの子は既定が min-width:auto のため、
+   中の広いテーブルが列幅を押し広げて画面全体が横スクロールしてしまう。
+   min-width:0 を与えて「はみ出さず内側でスクロールさせる」ようにする */
+.bottom-grid > *,
+.right-panel,
+.stack,
+.card { min-width: 0; }
+
+.card {
+  background: #fff;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  padding: 20px;
+}
+
+.card-title {
+  font-size: 14px;
+  font-weight: 700;
+  margin-bottom: 16px;
+  color: var(--text);
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.card-head .card-title { margin-bottom: 0; }
+
+.stack { display: flex; flex-direction: column; gap: 16px; }
+
+/* ═══════════ Quick Action ═══════════ */
+.quick-action-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  background: var(--navy);
+  color: #fff;
+  border: none;
+  border-radius: 10px;
+  padding: 16px 20px;
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background .15s, transform .1s;
+  line-height: 1.3;
+  font-family: inherit;
+}
+
+.quick-action-btn:hover:not(:disabled) { background: var(--navy-hover); transform: translateY(-1px); }
+.quick-action-btn:disabled { opacity: .6; cursor: not-allowed; transform: none; }
+.quick-action-btn .btn-sub { font-size: 11px; font-weight: 400; opacity: .75; }
+
+.quick-action-icon {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 14px; font-weight: 700;
+}
+
+.quick-action-btn + .quick-action-btn { margin-top: 10px; }
+
+/* セカンダリ（白地）のクイックアクション */
+.quick-action-btn.secondary {
+  background: #fff;
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+.quick-action-btn.secondary:hover:not(:disabled) { background: var(--bg); }
+
+/* ═══════════ Notice ═══════════ */
+.notice-list { list-style: none; }
+
+.notice-item {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.notice-item:last-child { border-bottom: none; }
+.notice-item::before { content: '•'; color: var(--navy); font-size: 14px; flex-shrink: 0; margin-top: -1px; }
+
+.right-panel { display: flex; flex-direction: column; gap: 16px; }
+.history-card { flex: 1; }
+
+/* ═══════════ Tables ═══════════ */
+.data-table { width: 100%; border-collapse: collapse; }
+
+.data-table th {
+  text-align: left;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  padding: 0 0 10px 0;
+  border-bottom: 1px solid var(--border);
+  letter-spacing: .04em;
+  white-space: nowrap;
+}
+
+.data-table td {
+  padding: 11px 0;
+  font-size: 13px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  vertical-align: middle;
+}
+
+.data-table tr:last-child td { border-bottom: none; }
+
+/* 履歴テーブルは最終列（更新日時）を右寄せにする */
+.history-table th:last-child,
+.history-table td:last-child { text-align: right; white-space: nowrap; }
+
+.table-scroll { overflow-x: auto; }
+
+.cell-keyword {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.empty-row {
+  text-align: center !important;
+  color: var(--text-secondary);
+  font-size: 13px;
+  padding: 28px 0 !important;
+}
+
+/* ═══════════ Badges ═══════════ */
+.badge {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 20px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.badge-pending    { background: #f1f5f9; color: var(--status-pending); }
+.badge-generating { background: #eff6ff; color: var(--status-generating); }
+.badge-done       { background: #ecfdf5; color: var(--status-done); }
+.badge-posted     { background: #eef2ff; color: var(--status-posted); }
+.badge-error      { background: #fef2f2; color: var(--status-error); }
+
+.see-all-btn {
+  display: block;
+  width: 100%;
+  margin-top: 14px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: #fff;
+  font-size: 13px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  text-align: center;
+  transition: background .15s, color .15s;
+  font-family: inherit;
+}
+
+.see-all-btn:hover { background: var(--bg); color: var(--text); }
+
+/* ═══════════ Buttons ═══════════ */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 8px;
+  padding: 8px 16px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid transparent;
+  font-family: inherit;
+  transition: background .15s, opacity .15s;
+  white-space: nowrap;
+}
+
+.btn-primary { background: var(--navy); color: #fff; }
+.btn-primary:hover:not(:disabled) { background: var(--navy-hover); }
+
+.btn-outline { background: #fff; color: var(--text); border-color: var(--border); }
+.btn-outline:hover:not(:disabled) { background: var(--bg); }
+
+.btn-sm { padding: 5px 12px; font-size: 12px; }
+.btn:disabled { opacity: .55; cursor: not-allowed; }
+
+/* ═══════════ Spinner ═══════════ */
+/* ボタン内に表示する小さなスピナー。disabled と必ずセットで使う */
+.spinner {
+  width: 13px; height: 13px;
+  border: 2px solid rgba(255,255,255,.35);
+  border-top-color: #fff;
+  border-radius: 50%;
+  animation: spin .7s linear infinite;
+  flex-shrink: 0;
+}
+
+.spinner.dark {
+  border-color: rgba(26,39,68,.2);
+  border-top-color: var(--navy);
+}
+
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* ═══════════ Form ═══════════ */
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 14px;
+  margin-bottom: 16px;
+}
+
+.form-field { display: flex; flex-direction: column; gap: 6px; }
+.form-field.full { grid-column: 1 / -1; }
+
+.form-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.form-label .required { color: var(--status-error); margin-left: 3px; }
+
+.form-input,
+.form-select {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 12px;
+  font-size: 13px;
+  font-family: inherit;
+  color: var(--text);
+  background: #fff;
+  transition: border-color .15s;
+  width: 100%;
+}
+
+.form-input:focus,
+.form-select:focus { outline: none; border-color: var(--navy); }
+
+.form-hint { font-size: 11px; color: var(--text-secondary); }
+.form-actions { display: flex; gap: 10px; justify-content: flex-end; }
+
+/* 入力エラー（キーワード未入力時などにフォーム内へ表示する） */
+.form-error {
+  font-size: 11px;
+  color: var(--status-error);
+  display: none;
+}
+
+.form-field.has-error .form-error { display: block; }
+.form-field.has-error .form-input { border-color: var(--status-error); }
+
+/* ═══════════ T-15: ページヘッダー（タイトル + 右端ボタン）═══════════ */
+.page-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 20px;
+}
+
+/* .page-head の中では見出しの下マージンをヘッダー側で管理する */
+.page-head .page-subtitle { margin-bottom: 0; }
+
+/* ═══════════ T-15: 開閉パネル（追加フォーム）═══════════ */
+/* height:auto はアニメーションできないため max-height で展開を表現する。
+   閉じているときは visibility も切ってフォーカスが入らないようにする */
+.collapse {
+  max-height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  transition: max-height .28s ease, visibility .28s, margin-bottom .28s ease;
+  margin-bottom: 0;
+}
+
+.collapse.open {
+  max-height: 520px;
+  visibility: visible;
+  margin-bottom: 16px;
+}
+
+/* ═══════════ T-15: 件数チップ ═══════════ */
+.count-chip {
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 3px 12px;
+  white-space: nowrap;
+}
+
+/* ═══════════ T-15: キーワード一覧テーブル ═══════════ */
+.keyword-table { min-width: 720px; }
+
+.keyword-table th,
+.keyword-table td { padding-right: 12px; }
+
+.keyword-table .col-action { text-align: right; padding-right: 0; white-space: nowrap; }
+
+.keyword-table .cell-sub {
+  color: var(--text-secondary);
+  font-size: 12px;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.keyword-table .cell-date { white-space: nowrap; color: var(--text-secondary); font-size: 12px; }
+
+/* T-20: 行ごとドロップダウン（参考記事・テンプレート選択） */
+.row-select {
+  font-size: 12px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fff;
+  color: var(--text-primary);
+  min-width: 130px;
+  max-width: 200px;
+  font-family: inherit;
+  cursor: pointer;
+}
+.row-select:focus {
+  outline: none;
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, .15);
+}
+.row-select:disabled {
+  opacity: .55;
+  cursor: not-allowed;
+}
+/* 選択セル（ドロップダウンを内包・幅制御用） */
+.cell-select {
+  white-space: nowrap;
+}
+
+/* 生成対象外（未処理以外）の行はボタンを出さず、状態だけを控えめに示す */
+.cell-note { font-size: 11px; color: var(--text-secondary); }
+
+/* ═══════════════════════════════════════════════════════
+   T-23追加: キーワード一覧のカード表示（900px以下で使う）
+
+   PC（901px〜）      : テーブル表示（従来どおり）
+   タブレット（641〜900px）: カード2カラム
+   モバイル（〜640px）  : カード1カラム
+
+   テーブルの7列を狭い画面に押し込むと横スクロールが必須になり、
+   「⚡生成」ボタンやドロップダウンが画面外に隠れてしまうため、
+   狭い画面ではカードに切り替える。
+   出し分けは display のみで行い、HTMLは両方を常に描画している
+   （renderKeywords が同じデータからテーブル行とカードを同時に作る）
+   ══════════════════════════════════════════════════════ */
+
+/* 既定（PC）は非表示。900px以下のメディアクエリで表示に切り替える */
+.keyword-cards { display: none; }
+
+.keyword-cards-loading,
+.keyword-cards-empty {
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 13px;
+  padding: 28px 0;
+}
+
+.keyword-cards-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* カード1枚 */
+.keyword-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 0;
+  /* カード間の仕切り（薄いボーダー） */
+  border-bottom: 1px solid var(--border);
+}
+
+.keyword-card:first-child { padding-top: 4px; }
+.keyword-card:last-child  { border-bottom: none; padding-bottom: 4px; }
+
+/* ① キーワード（大） */
+.keyword-card-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.45;
+  /* 長いキーワードでもカード幅を超えないように折り返す */
+  overflow-wrap: anywhere;
+}
+
+/* サブキーワード（小・グレー） */
+.keyword-card-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  margin-top: -4px; /* タイトルとの間を詰めて1かたまりに見せる */
+}
+
+/* ② ステータスバッジ + 更新日時 */
+.keyword-card-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.keyword-card-date {
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+/* ③ ドロップダウン（縦積み） */
+.keyword-card-selects {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.keyword-card-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0; /* select が親幅を押し広げないように */
+}
+
+.keyword-card-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+/* カード内のドロップダウンはテーブル用の幅制限を外して全幅にする */
+.keyword-card .row-select {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  padding: 7px 8px; /* タップしやすい高さにする */
+  font-size: 13px;
+}
+
+/* ④ アクション（カード最下部・常に見える位置） */
+.keyword-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ボタンは全幅にして押しやすくする。リンク・注記はそのままの見た目を保つ */
+.keyword-card-actions .btn,
+.keyword-card-actions .btn-retry {
+  width: 100%;
+  justify-content: center;
+  padding: 9px 12px;
+  font-size: 13px;
+}
+
+.keyword-card-actions .wp-link { font-size: 12px; }
+.keyword-card-actions .cell-note { font-size: 12px; }
+
+/* WordPress下書きへのリンク */
+.wp-link {
+  font-size: 11px;
+  color: var(--status-posted);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.wp-link:hover { text-decoration: underline; }
+
+/* T-22: 再試行ボタン（エラー行の生成ボタンを警告色に置き換える） */
+.btn-retry {
+  background: #fff7ed;
+  color: #c2410c;
+  border: 1px solid #fdba74;
+  padding: 5px 12px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background .15s;
+  font-family: inherit;
+}
+.btn-retry:hover:not(:disabled) { background: #fed7aa; }
+.btn-retry:disabled { opacity: .55; cursor: not-allowed; }
+
+/* ═══════════ T-15: 読み込み中の行 ═══════════ */
+.loading-row {
+  text-align: center !important;
+  padding: 28px 0 !important;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.loading-row .spinner { display: inline-block; vertical-align: -2px; margin-right: 6px; }
+
+/* ═══════════ T-15: 警告バー（シート構造の不足など）═══════════ */
+.notice-bar {
+  display: none;
+  align-items: center;
+  gap: 10px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  border-radius: 10px;
+  padding: 11px 16px;
+  font-size: 12.5px;
+  margin-bottom: 16px;
+  line-height: 1.5;
+}
+
+.notice-bar.show { display: flex; }
+.notice-bar svg { width: 17px; height: 17px; flex-shrink: 0; }
+
+/* ═══════════ T-18: 参考記事管理 ═══════════ */
+
+/* 記事本文の textarea（フォーム内・長文入力想定） */
+.reference-textarea {
+  min-height: 180px;
+  font-family: 'SF Mono', Monaco, Consolas, 'Courier New', monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+/* 参考記事一覧テーブル（キーワード一覧より狭め・列数少ないため） */
+.reference-table { min-width: 640px; }
+.reference-table th,
+.reference-table td { padding-right: 12px; }
+.reference-table .col-action { text-align: right; padding-right: 0; white-space: nowrap; }
+
+/* 記事名列（削除不可バッジと並ぶことがある） */
+.reference-table .cell-ref-name {
+  font-weight: 600;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 本文プレビュー列（サーバー側で80文字＋…に切り詰め済み） */
+.reference-table .cell-ref-preview {
+  color: var(--text-secondary);
+  font-size: 12px;
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 文字数列 */
+.reference-table .cell-ref-length {
+  color: var(--text-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+  text-align: right;
+}
+
+/* デフォルトバッジ（2行目のみ表示・削除不可の目印） */
+.badge-default {
+  display: inline-block;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--bg);
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 2px 8px;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+
+/* 削除ボタン（危険操作なので赤系のアウトライン） */
+.btn-danger {
+  background: transparent;
+  color: #b91c1c;
+  border: 1px solid #fecaca;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: background .15s;
+  font-family: inherit;
+}
+.btn-danger:hover:not(:disabled) { background: #fef2f2; }
+.btn-danger:disabled {
+  color: var(--text-secondary);
+  border-color: var(--border);
+  cursor: not-allowed;
+  opacity: .55;
+}
+.btn-danger svg { width: 12px; height: 12px; }
+
+/* 削除不可の代わりに表示するダッシュ */
+.cell-no-action {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+/* ═══════════ T-19: テンプレート管理 ═══════════ */
+/* .badge-default / .btn-danger / .cell-no-action は T-18 と共通で流用する（DRY） */
+
+/* 構成定義の textarea（フォーム内・カンマ区切り想定・T-18より短め） */
+.template-textarea {
+  min-height: 100px;
+  font-family: 'SF Mono', Monaco, Consolas, 'Courier New', monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+/* テンプレート一覧テーブル（列数少ないので狭め） */
+.template-table { min-width: 640px; }
+.template-table th,
+.template-table td { padding-right: 12px; }
+.template-table .col-action { text-align: right; padding-right: 0; white-space: nowrap; }
+
+/* テンプレート名列（デフォルトバッジと並ぶことがある） */
+.template-table .cell-tpl-name {
+  font-weight: 600;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 構成定義列（長文になりやすいので幅広め） */
+.template-table .cell-tpl-definition {
+  color: var(--text-secondary);
+  font-size: 12px;
+  max-width: 420px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ═══════════ Toast ═══════════ */
+/* google.script.run の成功/失敗をユーザーに見せる（サイレント失敗を防ぐ） */
+.toast-area {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 300;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 360px;
+}
+
+.toast {
+  background: var(--navy);
+  color: #fff;
+  border-radius: 10px;
+  padding: 12px 16px;
+  font-size: 13px;
+  line-height: 1.5;
+  box-shadow: 0 8px 24px rgba(26,39,68,.22);
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  animation: toast-in .2s ease-out;
+  word-break: break-word;
+}
+
+.toast.success { background: #065f46; }
+.toast.error   { background: #991b1b; }
+.toast svg { width: 16px; height: 16px; flex-shrink: 0; margin-top: 1px; }
+
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+/* ═══════════ Placeholder view ═══════════ */
+.placeholder-box {
+  background: #fff;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+  padding: 48px 24px;
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.placeholder-box strong { display: block; color: var(--text); font-size: 15px; margin-bottom: 6px; }
+
+/* ═══════════ Mobile hamburger / overlay ═══════════ */
+.hamburger {
+  display: none;
+  background: none;
+  border: none;
+  color: var(--text);
+  cursor: pointer;
+  padding: 4px;
+}
+
+.sidebar-overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,.4);
+  z-index: 90;
+}
+
+.sidebar-overlay.open { display: block; }
+
+/* ═══════════ Bottom nav (mobile) ═══════════ */
+.bottom-nav {
+  display: none;
+  position: fixed;
+  bottom: 0; left: 0; right: 0;
+  background: var(--navy);
+  height: 60px;
+  align-items: center;
+  justify-content: space-around;
+  z-index: 100;
+  border-top: 1px solid rgba(255,255,255,.08);
+}
+
+.bottom-nav-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  color: rgba(255,255,255,.55);
+  font-size: 9px;
+  cursor: pointer;
+  padding: 6px 10px;
+  transition: color .15s;
+  background: none;
+  border: none;
+  font-family: inherit;
+}
+
+.bottom-nav-item.active { color: #fff; }
+.bottom-nav-item svg { width: 18px; height: 18px; }
+
+/* ═══════════════════════════════════════════════════════
+   T-29: 記事一覧（ライブラリ形式カードグリッド）
+   ══════════════════════════════════════════════════════ */
+
+/* カードグリッド: PC3列・タブレット2列・モバイル1列 */
+.article-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px;
+  min-height: 120px; /* ローディング表示のために最低高を確保する */
+}
+
+/* ローディング表示（記事取得完了後にJSが非表示にする） */
+.article-loading {
+  grid-column: 1 / -1;
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 13px;
+  padding: 40px 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* 記事カード本体 */
+.article-card {
+  background: #fff;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: box-shadow .15s, transform .1s;
+  min-width: 0; /* グリッド内でテキストが溢れないように */
+}
+
+.article-card:hover {
+  box-shadow: 0 4px 16px rgba(26,39,68,.08);
+  transform: translateY(-1px);
+}
+
+/* カードヘッダー（バッジ + 日時を横並び） */
+.article-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+/* タイトル（メインキーワードの代わりに大きく表示する） */
+.article-card-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text);
+  line-height: 1.4;
+  /* 3行でクランプ（長すぎるタイトルは省略して高さを揃える） */
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* キーワード（タイトル下に控えめに表示） */
+.article-card-keyword {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* サブキーワード（さらに薄く、あれば表示・なければ display:none） */
+.article-card-sub {
+  font-size: 11px;
+  color: var(--text-secondary);
+  opacity: .75;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* T-17: メタディスクリプション（記事の要約・2行までの省略表示）
+   破線border-topで「本文とは別の要約」であることを視覚的に区別する。
+   空データは JS 側で要素自体を追加しないため display:none 制御は不要。 */
+.article-card-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  /* 2行までクランプ・超過は省略記号（…）で切る */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* 生成日時（右寄せ・薄いサブテキスト） */
+.article-card-date {
+  font-size: 11px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* WordPressで開くリンク（カード下部） */
+.article-card-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--status-posted);
+  text-decoration: none;
+  margin-top: auto; /* カードの高さが揃っても常に下端に配置する */
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.article-card-link:hover { text-decoration: underline; }
+.article-card-link svg { width: 12px; height: 12px; flex-shrink: 0; }
+
+/* WP URLがない場合のプレースホルダー（下書きリンク未取得状態） */
+.article-card-no-link {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: auto;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+/* 空状態（記事が0件のとき） */
+.articles-empty {
+  display: none; /* JSが .show を付けると表示される */
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 60px 24px;
+  text-align: center;
+}
+
+.articles-empty.show { display: flex; }
+
+.articles-empty-icon {
+  color: var(--border);
+  width: 56px; height: 56px;
+}
+
+.articles-empty-icon svg { width: 100%; height: 100%; }
+
+.articles-empty-title {
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.articles-empty-sub {
+  font-size: 13px;
+  color: var(--text-secondary);
+  margin-bottom: 4px;
+}
+
+/* ═══════════════════════════════════════════════════════
+   T-30: 生成履歴（全件テーブル）
+   ══════════════════════════════════════════════════════ */
+
+/* 全件履歴テーブルのカラム幅定義 */
+.full-history-table { min-width: 600px; }
+
+.full-history-table th,
+.full-history-table td { padding-right: 16px; }
+
+/* 日時列は固定幅で折り返しを防ぐ */
+.full-history-table .col-date {
+  white-space: nowrap;
+  width: 160px;
+}
+
+/* リンク列は右端に固定 */
+.full-history-table .col-link {
+  text-align: right;
+  padding-right: 0;
+  white-space: nowrap;
+}
+
+/* タイトル/キーワード列のテキストは溢れたら省略する */
+.full-history-table .cell-title {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* テーブルの縦スクロール（100件以上にならないよう上限はJSで制御する） */
+.history-scroll {
+  max-height: 560px;
+  overflow-y: auto;
+  overflow-x: auto;
+}
+
+/* ═══════════════════════════════════════════════════════
+   T-31: 設定画面
+   ══════════════════════════════════════════════════════ */
+
+/* 設定カード（プロパティ行を縦に並べる） */
+.settings-card { margin-bottom: 16px; }
+
+/* ローディング状態 */
+.settings-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  padding: 16px 0;
+}
+
+/* プロパティ行の一覧コンテナ（JSが描画完了後に表示する） */
+.settings-rows { display: none; }
+.settings-rows.show { display: block; }
+
+/* 1プロパティ分の行 */
+.settings-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-row:last-child { border-bottom: none; }
+
+/* 左側（プロパティ名 + 説明） */
+.settings-row-label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.settings-prop-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+  font-family: 'Courier New', 'Menlo', monospace;
+  letter-spacing: .02em;
+}
+
+.settings-prop-desc {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+/* 右側（値 or コントロール） */
+.settings-row-value {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+/* 値表示（マスク済みAPIキーやURLを表示する） */
+.settings-prop-value {
+  font-size: 13px;
+  font-family: 'Courier New', 'Menlo', monospace;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 10px;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 未設定の場合は赤字で目立たせる */
+.settings-prop-value.is-unset {
+  color: var(--status-error);
+  background: #fef2f2;
+  border-color: #fecaca;
+}
+
+/* モデル選択行のプルダウン幅を広げる */
+/* QA③: 注意書きを下の行へ折り返すため wrap を許可する */
+.settings-model-control { gap: 8px; flex-wrap: wrap; }
+.settings-model-select { width: 260px; }
+
+/* QA③: モデル切替時の注意書き（Haikuでは出典が自動掲載されない）
+   flex-basis:100% でプルダウンと同じ行ではなく必ず次の行に置く。
+   警告色は既存の .notice-bar と同じ配色に揃えている */
+.settings-model-warning {
+  flex: 0 0 100%;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  background: #fffbeb;
+  border: 1px solid #fde68a;
+  color: #92400e;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.settings-model-warning svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.settings-model-warning strong { font-weight: 700; }
+
+/* カード下部のボタンエリア */
+.settings-footer {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+/* 設定確認の結果アラート（成功/エラー） */
+.settings-alert {
+  display: none;
+  align-items: center;
+  gap: 10px;
+  border-radius: 10px;
+  padding: 12px 16px;
+  font-size: 13px;
+  margin-bottom: 16px;
+}
+
+.settings-alert.show { display: flex; }
+.settings-alert svg { width: 18px; height: 18px; flex-shrink: 0; }
+
+.settings-alert-success {
+  background: #ecfdf5;
+  border: 1px solid #6ee7b7;
+  color: #065f46;
+}
+
+.settings-alert-error {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #b91c1c;
+}
+
+/* 画面下部の補足説明（薄いテキスト） */
+.settings-note {
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.6;
+  margin-top: 8px;
+}
+
+/* ═══════════ Responsive ═══════════ */
+@media (max-width: 1100px) {
+  .bottom-grid { grid-template-columns: 260px 1fr; }
+  /* 記事グリッドはタブレットで2列 */
+  .article-grid { grid-template-columns: repeat(2, 1fr); }
+}
+
+@media (max-width: 900px) {
+  .status-grid { grid-template-columns: repeat(2, 1fr); }
+  .bottom-grid { grid-template-columns: 1fr; }
+  .form-grid { grid-template-columns: 1fr; }
+  /* 設定の行は縦積みにする */
+  .settings-row { flex-direction: column; gap: 10px; }
+  .settings-model-select { width: 100%; }
+
+  /* T-23追加: キーワード一覧はテーブルからカードへ切り替える。
+     7列テーブルを狭い画面に押し込むと生成ボタンが画面外に隠れるため */
+  .keyword-table-scroll { display: none; }
+
+  /* タブレット（641〜900px）は2カラムグリッド。
+     記事一覧（.article-grid）と同じ見せ方に揃えている。
+     1カラムだと横幅が余って間延びするため */
+  .keyword-cards {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 0 20px;
+  }
+
+  /* グリッドでは「最後の1枚」が必ずしも右下とは限らないため、
+     下ボーダーは行単位ではなくカード単位のまま残す。
+     ただし最後の2枚は仕切りを消して余白の帳尻を合わせる */
+  .keyword-cards .keyword-card:nth-last-child(-n + 2):nth-child(odd),
+  .keyword-cards .keyword-card:last-child {
+    border-bottom: none;
+  }
+
+  /* ローディング・空状態はグリッド全体に渡す */
+  .keyword-cards-loading,
+  .keyword-cards-empty { grid-column: 1 / -1; }
+
+  /* T-23: 縦積み時は値側を必ず親幅の中に収める。
+     .settings-row-value は flex-shrink:0 かつ min-width:auto のため、
+     長いURL（nowrap）が親を押し広げ、ページ全体が横スクロールしていた */
+  .settings-row-value {
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: 100%;
+    align-self: stretch;
+  }
+
+  /* T-23: 横スクロールできることを示す「スクロールシャドウ」。
+     背景を4枚重ね、attachment を使い分けることで
+     「実際にスクロールできるときだけ影が出る」状態をCSSだけで作る。
+       - カバー2枚 = local … 中身と一緒に動く（＝端にいる間は影を覆い隠す）
+       - 影2枚   = scroll … 枠に固定される
+     スクロール不要なテーブルでは、カバーが常に影の上に重なるため影は出ない。
+     一律のフェード（mask）だと、スクロール不要な表まで
+     文字が切れて見えてしまうため、この方式を採用した（JS判定は不要） */
+  .table-scroll {
+    background:
+      /* 左カバー（中身と一緒に動く） */
+      linear-gradient(to right, #fff 55%, rgba(255, 255, 255, 0)) left center,
+      /* 右カバー（同上） */
+      linear-gradient(to left,  #fff 55%, rgba(255, 255, 255, 0)) right center,
+      /* 左シャドウ（枠に固定） */
+      linear-gradient(to right, rgba(26, 39, 68, .16), rgba(26, 39, 68, 0)) left center,
+      /* 右シャドウ（同上） */
+      linear-gradient(to left,  rgba(26, 39, 68, .16), rgba(26, 39, 68, 0)) right center;
+    background-repeat: no-repeat;
+    background-size: 28px 100%, 28px 100%, 14px 100%, 14px 100%;
+    background-attachment: local, local, scroll, scroll;
+  }
+}
+
+@media (max-width: 640px) {
+  /* T-15: ページヘッダーは縦積みにして、追加ボタンを全幅にする */
+  .page-head { flex-direction: column; align-items: stretch; gap: 12px; }
+  .page-head .btn { width: 100%; }
+
+  .sidebar { transform: translateX(-100%); }
+  .sidebar.open { transform: translateX(0); }
+  .main { margin-left: 0; }
+  .hamburger { display: flex; }
+  .bottom-nav { display: flex; }
+  .content { padding: 16px 14px 80px; }
+  .header { padding: 0 14px; }
+  .status-grid { grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .status-card { padding: 14px; }
+  .status-count { font-size: 22px; }
+  .header-user span { display: none; }
+  .header-user .chevron { display: none; }
+  .page-title { font-size: 18px; }
+  .toast-area { right: 12px; left: 12px; bottom: 72px; max-width: none; }
+  /* 記事グリッドはモバイルで1列 */
+  .article-grid { grid-template-columns: 1fr; }
+
+  /* T-23追加: キーワードカードもモバイルは1列に戻す */
+  .keyword-cards { grid-template-columns: 1fr; }
+  /* 1列では「最後の1枚」だけ仕切りを消す（2カラム用の指定を打ち消す） */
+  .keyword-cards .keyword-card:nth-last-child(-n + 2):nth-child(odd) {
+    border-bottom: 1px solid var(--border);
+  }
+  .keyword-cards .keyword-card:last-child { border-bottom: none; }
+  /* 設定プロパティ値は全幅。
+     T-23: モバイルでは省略（…）ではなく折り返して全文を読めるようにする。
+     ngrok URL の確認は設定画面の主目的のため、途中で切れると用を成さない */
+  .settings-prop-value {
+    max-width: 100%;
+    white-space: normal;
+    word-break: break-all;
+  }
+}
+</style>

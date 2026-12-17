@@ -1,0 +1,776 @@
+<!DOCTYPE html>
+<!--
+  index.html
+  役割: GAS Webアプリのメイン画面（SPA構成）
+        doGet() から HtmlService.createTemplateFromFile('index').evaluate() で配信される
+
+  構成:
+    サイドバー（固定）+ ヘッダー（sticky）+ .view を切り替えるコンテンツ領域
+    タブ切替はJavaScriptのみで行い、サーバーへの往復は発生させない
+
+  データの流れ:
+    画面表示 → javascript.html が google.script.run でGAS関数を呼ぶ → DOMへ反映
+    初期表示ではスケルトン（skeleton）を出し、取得後に実データへ差し替える
+
+  デザイン参照: bolt-reference/dashboard.html
+
+  ビュー一覧（5→8に拡張）:
+    view-dashboard  ダッシュボード（T-13/T-14）
+    view-keywords   キーワード一覧（T-15）
+    view-articles   記事一覧（T-29）  ← 新規実装
+    view-history    生成履歴（T-30）  ← 新規実装
+    view-settings   設定（T-31）      ← 新規実装
+-->
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <base target="_top" />
+    <title>ブログ記事自動生成ツール</title>
+    <?!= include('stylesheet') ?>
+  </head>
+  <body>
+
+    <!-- ═══════════ Sidebar overlay（モバイル時のみ表示） ═══════════ -->
+    <div class="sidebar-overlay" id="overlay"></div>
+
+    <!-- ═══════════ Sidebar ═══════════ -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-logo">
+        <div class="logo-icon">
+          <svg viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.8">
+            <path d="M2 4h12M2 8h8M2 12h10" />
+            <circle cx="13" cy="11" r="2.5" fill="#fff" stroke="none" />
+            <path d="M13 9v2l1 1" stroke="#1a2744" stroke-width="1.2" stroke-linecap="round" />
+          </svg>
+        </div>
+        Blog AI Generator
+      </div>
+
+      <nav class="sidebar-nav">
+        <button class="nav-item active" data-view="dashboard">
+          <svg viewBox="0 0 20 20" fill="currentColor"><path d="M10.707 2.293a1 1 0 00-1.414 0l-7 7a1 1 0 001.414 1.414L4 10.414V17a1 1 0 001 1h3a1 1 0 001-1v-2a1 1 0 011-1h2a1 1 0 011 1v2a1 1 0 001 1h3a1 1 0 001-1v-6.586l.293.293a1 1 0 001.414-1.414l-7-7z"/></svg>
+          ダッシュボード
+        </button>
+        <button class="nav-item" data-view="keywords">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="5"/><path d="M18 18l-4-4" stroke-linecap="round"/></svg>
+          キーワード一覧
+        </button>
+        <button class="nav-item" data-view="references">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 3h9l3 3v11a1 1 0 01-1 1H4a1 1 0 01-1-1V4a1 1 0 011-1z"/><path d="M13 3v3h3" stroke-linejoin="round"/><path d="M6 10h8M6 13h8M6 16h5" stroke-linecap="round"/></svg>
+          参考記事
+        </button>
+        <button class="nav-item" data-view="templates">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="14" height="14" rx="2"/><path d="M3 7h14M7 3v14" stroke-linecap="round"/></svg>
+          テンプレート
+        </button>
+        <button class="nav-item" data-view="articles">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="14" height="14" rx="2"/><path d="M7 7h6M7 10h6M7 13h4" stroke-linecap="round"/></svg>
+          記事一覧
+        </button>
+        <button class="nav-item" data-view="history">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="7"/><path d="M10 6v4l3 2" stroke-linecap="round"/></svg>
+          生成履歴
+        </button>
+        <button class="nav-item" data-view="settings">
+          <!--
+            設定アイコン（線画の歯車）
+            以前は「円＋放射状の直線」だったが、線が円から離れているため
+            太陽（晴れマーク）に見えてしまっていた。歯が外周とつながった
+            歯車の輪郭線に変更している。
+            viewBox が他アイコン（0 0 20 20）と違うのは、この歯車が 24 基準で
+            設計されているため。表示サイズはCSS（.nav-item svg）で揃うので問題ない。
+            線の太さは 24/20 倍して 1.9 にし、周りのアイコンと同じ重さに見えるようにした。
+          -->
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+          設定
+        </button>
+      </nav>
+
+      <!-- APIステータス: T-14で google.script.run により実際の疎通結果へ更新する -->
+      <div class="sidebar-bottom">
+        <div class="api-status-box">
+          <div class="api-status-title">APIステータス</div>
+          <div class="api-status-row">
+            <span>Claude API</span>
+            <span class="status-ok is-checking" id="apiStatusClaude"><span class="dot"></span> 確認中</span>
+          </div>
+          <div class="api-status-row">
+            <span>WordPress API</span>
+            <span class="status-ok is-checking" id="apiStatusWordPress"><span class="dot"></span> 確認中</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">© 2026 Blog AI Generator</div>
+    </aside>
+
+    <!-- ═══════════ Main ═══════════ -->
+    <div class="main">
+
+      <!-- ─────────── Header ─────────── -->
+      <header class="header">
+        <div style="display:flex;align-items:center;gap:12px;">
+          <button class="hamburger" id="hamburger" aria-label="メニューを開く">
+            <svg width="22" height="22" viewBox="0 0 22 22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <path d="M3 6h16M3 11h16M3 16h16" />
+            </svg>
+          </button>
+          <span class="header-title" id="headerTitle">ダッシュボード</span>
+        </div>
+        <div class="header-right">
+          <button class="header-bell" id="refreshBtn" title="最新の状態に更新">
+            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7">
+              <path d="M10 2a6 6 0 00-6 6v3l-2 2v1h16v-1l-2-2V8a6 6 0 00-6-6z" />
+              <path d="M8 17a2 2 0 004 0" stroke-linecap="round" />
+            </svg>
+          </button>
+          <div class="header-user">
+            <div class="avatar">M</div>
+            <span>マーケ担当</span>
+            <svg class="chevron" width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 5l4 4 4-4"/></svg>
+          </div>
+        </div>
+      </header>
+
+      <!-- ─────────── Content ─────────── -->
+      <div class="content">
+
+        <!-- ═════ View: ダッシュボード ═════ -->
+        <section class="view active" id="view-dashboard">
+          <div class="page-title">ダッシュボード</div>
+          <div class="page-subtitle">キーワードをもとに、AIがブログ記事を自動生成します。</div>
+
+          <!-- エラー件数が1件以上のときだけJSが .show を付ける -->
+          <div class="error-banner" id="errorBanner">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7">
+              <circle cx="10" cy="10" r="8" /><path d="M10 6v5M10 14h.01" stroke-linecap="round" />
+            </svg>
+            <span id="errorBannerText">生成に失敗したキーワードがあります。</span>
+          </div>
+
+          <!-- ─── ステータスカード4枚 ─── -->
+          <!-- 件数はシートのステータス列を集計して取得する（T-14で反映） -->
+          <div class="status-grid">
+            <div class="status-card">
+              <div class="status-icon pending">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="14" height="14" rx="2"/><path d="M7 7h6M7 10h6M7 13h4" stroke-linecap="round"/></svg>
+              </div>
+              <div class="status-info">
+                <div class="status-label">未処理</div>
+                <div class="status-count"><span class="skeleton" id="countPending"></span><span class="unit">件</span></div>
+              </div>
+            </div>
+
+            <div class="status-card">
+              <div class="status-icon generating">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="7"/><path d="M10 6v4l2 2" stroke-linecap="round"/></svg>
+              </div>
+              <div class="status-info">
+                <div class="status-label">生成中</div>
+                <div class="status-count"><span class="skeleton" id="countGenerating"></span><span class="unit">件</span></div>
+              </div>
+            </div>
+
+            <div class="status-card">
+              <div class="status-icon done">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10" cy="10" r="7"/><path d="M7 10l2.5 2.5L13 7.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </div>
+              <div class="status-info">
+                <div class="status-label">完了</div>
+                <div class="status-count"><span class="skeleton" id="countDone"></span><span class="unit">件</span></div>
+              </div>
+            </div>
+
+            <div class="status-card">
+              <div class="status-icon posted">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 16l7-13 3 6 3-3 2 4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              </div>
+              <div class="status-info">
+                <div class="status-label">投稿済み</div>
+                <div class="status-count"><span class="skeleton" id="countPosted"></span><span class="unit">件</span></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ─── 下段: クイックアクション / お知らせ / 生成履歴 ─── -->
+          <div class="bottom-grid">
+
+            <div class="stack">
+              <div class="card">
+                <div class="card-title">クイックアクション</div>
+                <button class="quick-action-btn" id="quickGenerateBtn">
+                  <div class="quick-action-icon">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 2v12M2 8h12"/></svg>
+                    新しい記事を生成
+                  </div>
+                  <div class="btn-sub">未処理のキーワードから記事を生成します</div>
+                </button>
+                <button class="quick-action-btn secondary" data-view="keywords">
+                  <div class="quick-action-icon">
+                    <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="8" cy="8" r="5"/><path d="M18 18l-4-4" stroke-linecap="round"/></svg>
+                    キーワードを追加
+                  </div>
+                  <div class="btn-sub">生成対象のキーワードを登録します</div>
+                </button>
+              </div>
+
+              <div class="card">
+                <div class="card-title">お知らせ</div>
+                <ul class="notice-list">
+                  <li class="notice-item">生成には20〜60秒かかります。完了までタブを閉じないでください。</li>
+                  <li class="notice-item">記事はWordPressに「下書き」で保存されます。公開前に必ず内容を確認してください。</li>
+                </ul>
+              </div>
+            </div>
+
+            <div class="right-panel">
+              <div class="card history-card">
+                <div class="card-head">
+                  <div class="card-title">最近の生成履歴</div>
+                </div>
+                <div class="table-scroll">
+                  <table class="data-table history-table">
+                    <thead>
+                      <tr>
+                        <th>キーワード</th>
+                        <th>ステータス</th>
+                        <th>更新日時</th>
+                      </tr>
+                    </thead>
+                    <!-- 行はJSが描画する（T-14） -->
+                    <tbody id="historyTableBody">
+                      <tr><td class="empty-row" colspan="3">読み込み中...</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+                <button class="see-all-btn" data-view="history">すべての履歴を見る</button>
+              </div>
+            </div>
+
+          </div>
+        </section>
+
+        <!-- ═════ View: キーワード一覧（T-15） ═════ -->
+        <section class="view" id="view-keywords">
+
+          <!-- ① ページヘッダー -->
+          <div class="page-head">
+            <div>
+              <div class="page-title">キーワード一覧</div>
+              <div class="page-subtitle">登録済みのキーワードと生成ステータスを管理します。</div>
+            </div>
+            <button class="btn btn-primary" id="toggleFormBtn" type="button">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 2v12M2 8h12"/></svg>
+              キーワードを追加
+            </button>
+          </div>
+
+          <!-- シート構造が古い場合の案内（「更新日時」列が無いときにJSが .show を付ける） -->
+          <div class="notice-bar" id="keywordNotice">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7">
+              <circle cx="10" cy="10" r="8" /><path d="M10 6v5M10 14h.01" stroke-linecap="round" />
+            </svg>
+            <span id="keywordNoticeText"></span>
+          </div>
+
+          <!-- ② キーワード追加フォーム（初期は閉じた状態） -->
+          <div class="collapse" id="keywordFormWrap">
+            <div class="card">
+              <div class="card-title">新しいキーワードを追加</div>
+              <form id="keywordForm" novalidate>
+                <div class="form-grid">
+                  <div class="form-field full" id="fieldKeyword">
+                    <label class="form-label" for="fKeyword">
+                      キーワード<span class="required">*</span>
+                    </label>
+                    <input class="form-input" id="fKeyword" type="text"
+                           placeholder="例: 勤怠管理 エクセル 限界" autocomplete="off" />
+                    <div class="form-error" id="fKeywordError">キーワードを入力してください。</div>
+                  </div>
+
+                  <div class="form-field">
+                    <label class="form-label" for="fSubKeyword">サブキーワード</label>
+                    <input class="form-input" id="fSubKeyword" type="text"
+                           placeholder="例: 勤怠管理システム, 労務管理" autocomplete="off" />
+                    <div class="form-hint">複数ある場合はカンマ（,）で区切ってください。</div>
+                  </div>
+
+                  <div class="form-field">
+                    <label class="form-label" for="fSearchIntent">検索意図</label>
+                    <input class="form-input" id="fSearchIntent" type="text"
+                           placeholder="例: エクセル管理の限界と乗り換え先を知りたい" autocomplete="off" />
+                    <div class="form-hint">読者が何を解決したいかを書くと精度が上がります。</div>
+                  </div>
+                </div>
+
+                <div class="form-actions">
+                  <button class="btn btn-outline" id="cancelFormBtn" type="button">キャンセル</button>
+                  <button class="btn btn-primary" id="submitKeywordBtn" type="submit">追加する</button>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <!-- ③ キーワード一覧テーブル -->
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title">登録済みキーワード</div>
+              <span class="count-chip" id="keywordCount">—</span>
+            </div>
+            <!-- T-23追加: keyword-table-scroll は900px以下でカード表示に切り替えるための目印。
+                 他画面の .table-scroll には影響させない -->
+            <div class="table-scroll keyword-table-scroll">
+              <table class="data-table keyword-table">
+                <thead>
+                  <tr>
+                    <th>キーワード</th>
+                    <th>サブキーワード</th>
+                    <th>参考記事</th>
+                    <th>テンプレート</th>
+                    <th>ステータス</th>
+                    <th>更新日時</th>
+                    <th class="col-action">操作</th>
+                  </tr>
+                </thead>
+                <!-- 行はJSが描画する -->
+                <tbody id="keywordTableBody">
+                  <tr>
+                    <td class="loading-row" colspan="7">
+                      <span class="spinner dark"></span>読み込み中...
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!--
+              T-23追加: 900px以下で使うカード表示（テーブルとは display で出し分ける）
+                モバイル（〜640px）  : 1カラム
+                タブレット（641〜900px）: 2カラムグリッド
+              中身は renderKeywords() がテーブル行と同じデータから同時に描画する。
+              テーブル側のHTMLは変更していないため、PC表示は従来どおり。
+            -->
+            <div class="keyword-cards" id="keywordCardList">
+              <div class="keyword-cards-loading">
+                <span class="spinner dark"></span>読み込み中...
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ═════ View: 参考記事管理（T-18） ═════ -->
+        <!--
+          表示対象: シート②「参考記事」の全行（記事名 / 本文プレビュー80文字 / 文字数）
+          新規登録: 折りたたみフォーム（T-15 と同じ collapse パターン）
+          削除: 行ごとの削除ボタン。ただし2行目（デフォルト）は削除不可バッジ表示
+          JSの loadReferences() が getReferenceList() を呼んで描画する
+        -->
+        <section class="view" id="view-references">
+
+          <!-- ① ページヘッダー -->
+          <div class="page-head">
+            <div>
+              <div class="page-title">参考記事管理</div>
+              <div class="page-subtitle">Claude に渡すトーン・文体サンプルを管理します。</div>
+            </div>
+            <button class="btn btn-primary" id="toggleReferenceFormBtn" type="button">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 2v12M2 8h12"/></svg>
+              参考記事を追加
+            </button>
+          </div>
+
+          <!-- ② 参考記事追加フォーム（初期は閉じた状態） -->
+          <div class="collapse" id="referenceFormWrap">
+            <div class="card">
+              <div class="card-title">新しい参考記事を追加</div>
+              <form id="referenceForm" novalidate>
+                <div class="form-grid">
+                  <div class="form-field full" id="fieldReferenceName">
+                    <label class="form-label" for="fReferenceName">
+                      記事名<span class="required">*</span>
+                    </label>
+                    <input class="form-input" id="fReferenceName" type="text"
+                           placeholder="例: IT導入補助金の解説記事" autocomplete="off" />
+                    <div class="form-error" id="fReferenceNameError">記事名を入力してください。</div>
+                    <div class="form-hint">キーワード管理シートのD列で選択するときの識別名になります。</div>
+                  </div>
+
+                  <div class="form-field full" id="fieldReferenceContent">
+                    <label class="form-label" for="fReferenceContent">
+                      記事本文<span class="required">*</span>
+                    </label>
+                    <textarea class="form-input reference-textarea" id="fReferenceContent"
+                              rows="8"
+                              placeholder="Markdown のまま貼り付けOK。この記事のトーン・文体で Claude が生成します。"></textarea>
+                    <div class="form-error" id="fReferenceContentError">記事本文を入力してください。</div>
+                    <div class="form-hint">Claude にトーン参照させる全文を貼り付けてください（数千〜1万文字OK）。</div>
+                  </div>
+                </div>
+
+                <div class="form-actions">
+                  <button class="btn btn-outline" id="cancelReferenceFormBtn" type="button">キャンセル</button>
+                  <button class="btn btn-primary" id="submitReferenceBtn" type="submit">登録する</button>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <!-- ③ 参考記事一覧テーブル -->
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title">登録済み参考記事</div>
+              <span class="count-chip" id="referenceCount">—</span>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table reference-table">
+                <thead>
+                  <tr>
+                    <th>記事名</th>
+                    <th>本文プレビュー</th>
+                    <th>文字数</th>
+                    <th class="col-action">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="referenceTableBody">
+                  <tr>
+                    <td class="loading-row" colspan="4">
+                      <span class="spinner dark"></span>読み込み中...
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ═════ View: テンプレート管理（T-19） ═════ -->
+        <!--
+          表示対象: シート③「構成テンプレート」の全行（テンプレート名 / 構成定義）
+          新規登録: 折りたたみフォーム（T-18 と同じ collapse パターン）
+          削除: 行ごとの削除ボタン。ただし2行目（デフォルト）は削除不可バッジ表示
+          JSの loadTemplates() が getTemplateList() を呼んで描画する
+        -->
+        <section class="view" id="view-templates">
+
+          <!-- ① ページヘッダー -->
+          <div class="page-head">
+            <div>
+              <div class="page-title">テンプレート管理</div>
+              <div class="page-subtitle">記事の構成（見出しの並び順）テンプレートを管理します。</div>
+            </div>
+            <button class="btn btn-primary" id="toggleTemplateFormBtn" type="button">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 2v12M2 8h12"/></svg>
+              テンプレートを追加
+            </button>
+          </div>
+
+          <!-- ② テンプレート追加フォーム（初期は閉じた状態） -->
+          <div class="collapse" id="templateFormWrap">
+            <div class="card">
+              <div class="card-title">新しいテンプレートを追加</div>
+              <form id="templateForm" novalidate>
+                <div class="form-grid">
+                  <div class="form-field full" id="fieldTemplateName">
+                    <label class="form-label" for="fTemplateName">
+                      テンプレート名<span class="required">*</span>
+                    </label>
+                    <input class="form-input" id="fTemplateName" type="text"
+                           placeholder="例: 課題→解決策→事例パターン" autocomplete="off" />
+                    <div class="form-error" id="fTemplateNameError">テンプレート名を入力してください。</div>
+                    <div class="form-hint">キーワード管理シートのE列で選択するときの識別名になります。</div>
+                  </div>
+
+                  <div class="form-field full" id="fieldTemplateDefinition">
+                    <label class="form-label" for="fTemplateDefinition">
+                      構成定義<span class="required">*</span>
+                    </label>
+                    <textarea class="form-input template-textarea" id="fTemplateDefinition"
+                              rows="4"
+                              placeholder="タイトル, 導入, H2:課題の背景, H2:解決策の提案, H2:導入事例, まとめ"></textarea>
+                    <div class="form-error" id="fTemplateDefinitionError">構成定義を入力してください。</div>
+                    <div class="form-hint">Claude に渡す見出し構成を、カンマ区切りで指定してください。</div>
+                  </div>
+                </div>
+
+                <div class="form-actions">
+                  <button class="btn btn-outline" id="cancelTemplateFormBtn" type="button">キャンセル</button>
+                  <button class="btn btn-primary" id="submitTemplateBtn" type="submit">登録する</button>
+                </div>
+              </form>
+            </div>
+          </div>
+
+          <!-- ③ テンプレート一覧テーブル -->
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title">登録済みテンプレート</div>
+              <span class="count-chip" id="templateCount">—</span>
+            </div>
+            <div class="table-scroll">
+              <table class="data-table template-table">
+                <thead>
+                  <tr>
+                    <th>テンプレート名</th>
+                    <th>構成定義</th>
+                    <th class="col-action">操作</th>
+                  </tr>
+                </thead>
+                <tbody id="templateTableBody">
+                  <tr>
+                    <td class="loading-row" colspan="3">
+                      <span class="spinner dark"></span>読み込み中...
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ═════ View: 記事一覧（T-29） ═════ -->
+        <!--
+          表示対象: ステータスが「完了」または「投稿済み」の行のみ
+          カードグリッド: PC3列・タブレット2列・モバイル1列
+          JSの renderArticlesView() が getKeywordList() のデータをフィルタして描画する
+        -->
+        <section class="view" id="view-articles">
+          <div class="page-head">
+            <div>
+              <div class="page-title">記事一覧</div>
+              <div class="page-subtitle">生成済み・投稿済みの記事を確認します。</div>
+            </div>
+          </div>
+
+          <!-- カードグリッド（JSが描画する） -->
+          <div class="article-grid" id="articleGrid">
+            <!-- ローディング状態（初期） -->
+            <div class="article-loading" id="articleLoading">
+              <span class="spinner dark"></span>読み込み中...
+            </div>
+          </div>
+
+          <!-- 空状態（記事が0件のとき JSが .show を付ける） -->
+          <div class="articles-empty" id="articlesEmpty">
+            <div class="articles-empty-icon">
+              <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="1.5">
+                <rect x="8" y="6" width="32" height="36" rx="3"/>
+                <path d="M16 16h16M16 22h16M16 28h10" stroke-linecap="round"/>
+              </svg>
+            </div>
+            <div class="articles-empty-title">まだ記事が生成されていません</div>
+            <div class="articles-empty-sub">キーワードを追加して記事を生成しましょう。</div>
+            <button class="btn btn-primary" data-view="keywords">キーワード管理へ</button>
+          </div>
+        </section>
+
+        <!-- ═════ View: 生成履歴（T-30） ═════ -->
+        <!--
+          表示対象: ステータスに値がある全行（未処理・エラーも含む）
+          テーブル: 更新日時の新しい順・最大100件
+          JSの renderHistoryView() が getKeywordList() のデータをソートして描画する
+        -->
+        <section class="view" id="view-history">
+          <div class="page-head">
+            <div>
+              <div class="page-title">生成履歴</div>
+              <div class="page-subtitle">すべての生成履歴を新しい順に表示します（最大100件）。</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div class="card-title">生成履歴一覧</div>
+              <span class="count-chip" id="historyAllCount">—</span>
+            </div>
+            <div class="table-scroll history-scroll">
+              <table class="data-table full-history-table">
+                <thead>
+                  <tr>
+                    <th class="col-date">更新日時</th>
+                    <th>タイトル / キーワード</th>
+                    <th>ステータス</th>
+                    <th class="col-link">下書きリンク</th>
+                  </tr>
+                </thead>
+                <!-- 行はJSが描画する -->
+                <tbody id="historyAllTableBody">
+                  <tr>
+                    <td class="loading-row" colspan="4">
+                      <span class="spinner dark"></span>読み込み中...
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ═════ View: 設定（T-31） ═════ -->
+        <!--
+          表示内容:
+            - スクリプトプロパティ4つの確認（APIキーはマスク済み）
+            - CLAUDE_MODEL のみプルダウンで切替可能
+            - 「設定確認」ボタンで checkProperties() を呼ぶ
+          接続テスト（Claude API / WP への実リクエスト）は H-02 で実装予定
+        -->
+        <section class="view" id="view-settings">
+          <div class="page-head">
+            <div>
+              <div class="page-title">設定</div>
+              <div class="page-subtitle">APIキーはGASのスクリプトプロパティで管理されます。</div>
+            </div>
+          </div>
+
+          <!-- 設定確認の結果メッセージ（JSが操作する） -->
+          <div class="settings-alert settings-alert-success" id="settingsAlertSuccess">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M4 10.5l4 4 8-8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="settingsAlertSuccessText">すべてのプロパティが正常に設定されています。</span>
+          </div>
+          <div class="settings-alert settings-alert-error" id="settingsAlertError">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
+              <circle cx="10" cy="10" r="8"/><path d="M10 6v5M10 14h.01" stroke-linecap="round"/>
+            </svg>
+            <span id="settingsAlertErrorText"></span>
+          </div>
+
+          <!-- プロパティ一覧セクション -->
+          <div class="card settings-card">
+            <div class="card-title">スクリプトプロパティ</div>
+
+            <!-- ローディング中（JSが非表示にする） -->
+            <div class="settings-loading" id="settingsLoading">
+              <span class="spinner dark"></span>設定を読み込み中...
+            </div>
+
+            <!-- プロパティ行一覧（JSが描画後に表示する） -->
+            <div class="settings-rows" id="settingsRows">
+
+              <!-- CLAUDE_API_KEY -->
+              <div class="settings-row">
+                <div class="settings-row-label">
+                  <span class="settings-prop-name">CLAUDE_API_KEY</span>
+                  <span class="settings-prop-desc">Claude API の認証キー</span>
+                </div>
+                <div class="settings-row-value">
+                  <span class="settings-prop-value" id="settingsClaudeApiKey">—</span>
+                </div>
+              </div>
+
+              <!-- CLAUDE_MODEL（プルダウンで切替） -->
+              <div class="settings-row">
+                <div class="settings-row-label">
+                  <span class="settings-prop-name">CLAUDE_MODEL</span>
+                  <span class="settings-prop-desc">使用するClaudeモデル</span>
+                </div>
+                <div class="settings-row-value settings-model-control">
+                  <select class="form-select settings-model-select" id="settingsModelSelect">
+                    <option value="claude-haiku-4-5">claude-haiku-4-5（開発・コスト重視）</option>
+                    <option value="claude-sonnet-4-6">claude-sonnet-4-6（本番・品質重視）</option>
+                  </select>
+                  <!-- 変更後に有効化される（初期は disabled） -->
+                  <button class="btn btn-primary btn-sm" id="settingsModelSaveBtn" disabled>保存</button>
+
+                  <!--
+                    QA③修正（H-03の既知の制約）:
+                    出典の自動掲載は Web検索ツールの実行が前提だが、Haiku 4.5 では
+                    検索が呼ばれず出典が本文末尾に出ない（2026-07-29 実測）。
+                    この画面から誰でもモデルを切り替えられるため、
+                    切り替える人がその場で気づけるよう画面上に明示する。
+                  -->
+                  <div class="settings-model-warning">
+                    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                      <path d="M10 2.5L18.5 17H1.5L10 2.5z" stroke-linejoin="round" />
+                      <path d="M10 8v3.5M10 14h.01" stroke-linecap="round" />
+                    </svg>
+                    <span>
+                      Haiku では<strong>出典の自動掲載が機能しません</strong>。
+                      本番運用は Sonnet を推奨します。
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- WP_BASE_URL -->
+              <div class="settings-row">
+                <div class="settings-row-label">
+                  <span class="settings-prop-name">WP_BASE_URL</span>
+                  <span class="settings-prop-desc">WordPressサイトのURL</span>
+                </div>
+                <div class="settings-row-value">
+                  <span class="settings-prop-value" id="settingsWpBaseUrl">—</span>
+                </div>
+              </div>
+
+              <!-- WP_API_KEY -->
+              <div class="settings-row">
+                <div class="settings-row-label">
+                  <span class="settings-prop-name">WP_API_KEY</span>
+                  <span class="settings-prop-desc">WordPress Application Password（Base64）</span>
+                </div>
+                <div class="settings-row-value">
+                  <span class="settings-prop-value" id="settingsWpApiKey">—</span>
+                </div>
+              </div>
+
+            </div>
+
+            <!-- 設定確認ボタン -->
+            <div class="settings-footer">
+              <button class="btn btn-outline" id="settingsCheckBtn">
+                <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8">
+                  <circle cx="10" cy="10" r="8"/><path d="M10 9v5M10 6h.01" stroke-linecap="round"/>
+                </svg>
+                設定確認
+              </button>
+            </div>
+          </div>
+
+          <!-- 補足説明 -->
+          <p class="settings-note">
+            ※ Claude API / WordPress の接続テスト機能は v1.0（H-02）で導入予定です。
+            現在の「設定確認」はスクリプトプロパティの存在チェックのみを行います。
+          </p>
+        </section>
+
+      </div>
+    </div>
+
+    <!-- ═══════════ Bottom nav（モバイル時のみ表示） ═══════════ -->
+    <nav class="bottom-nav">
+      <button class="bottom-nav-item active" data-view="dashboard">
+        <svg viewBox="0 0 20 20" fill="currentColor"><path d="M10.707 2.293a1 1 0 00-1.414 0l-7 7a1 1 0 001.414 1.414L4 10.414V17a1 1 0 001 1h3a1 1 0 001-1v-2a1 1 0 011-1h2a1 1 0 011 1v2a1 1 0 001 1h3a1 1 0 001-1v-6.586l.293.293a1 1 0 001.414-1.414l-7-7z"/></svg>
+        ダッシュボード
+      </button>
+      <button class="bottom-nav-item" data-view="keywords">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="8" cy="8" r="5"/><path d="M18 18l-4-4" stroke-linecap="round"/></svg>
+        キーワード
+      </button>
+      <button class="bottom-nav-item" data-view="articles">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="14" height="14" rx="2"/><path d="M7 7h6M7 10h6M7 13h4" stroke-linecap="round"/></svg>
+        記事一覧
+      </button>
+      <button class="bottom-nav-item" data-view="history">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="10" cy="10" r="7"/><path d="M10 6v4l3 2" stroke-linecap="round"/></svg>
+        履歴
+      </button>
+      <button class="bottom-nav-item" data-view="settings">
+        <!-- サイドバーと同じ歯車アイコン（旧: 円＋十字の線で方位磁針のように見えていた） -->
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"/>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+        </svg>
+        設定
+      </button>
+    </nav>
+
+    <!-- トーストの差し込み先（google.script.run の結果通知） -->
+    <div class="toast-area" id="toastArea"></div>
+
+    <?!= include('javascript') ?>
+  </body>
+</html>

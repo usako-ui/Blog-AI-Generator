@@ -1,0 +1,2263 @@
+<script>
+    /**
+     * javascript.html
+     * 役割: Webアプリのクライアントサイド JavaScript
+     *       index.html の include('javascript') 呼び出しでインクルードされる
+     *       ※このファイル内にスクリプトレット記法を書かないこと（インクルード時に誤解釈される恐れがあるため）
+     *
+     * 実装済み（T-13 / UI操作レイヤー）:
+     *   - ビュー切替（SPA。サーバー往復なし）
+     *   - モバイル用サイドバーの開閉
+     *   - トースト表示 / ボタンのローディング制御
+     *   - ステータスカード・履歴テーブル・APIステータスの描画関数
+     *
+     * 実装済み（T-14 / データ取得レイヤー）:
+     *   - callGas()             google.script.run の呼び出しを1箇所に統一
+     *   - loadDashboard()       件数と履歴を取得して反映
+     *   - loadConnectionStatus() APIステータスを取得して反映
+     *   - handleQuickGenerate() 生成ボタン（ローディング制御 + 完了後の件数再取得）
+     *
+     * 実装済み（T-15 / キーワード一覧）:
+     *   - toggleKeywordForm()   追加フォームの開閉
+     *   - handleAddKeyword()    バリデーション + 追加 + 一覧再取得
+     *   - loadKeywords()        一覧の取得と描画
+     *   - handleRowGenerate()   行ごとの生成（実行中は全行のボタンを無効化）
+     *
+     * 実装済み（T-29 / 記事一覧）:
+     *   - renderArticlesView()  getKeywordList() → 完了/投稿済みでフィルタ → カード描画
+     *
+     * 実装済み（T-30 / 生成履歴）:
+     *   - renderHistoryView()   getKeywordList() → 全ステータス → 更新日時の新しい順テーブル描画
+     *
+     * 実装済み（T-31 / 設定）:
+     *   - renderSettingsView()  getSettings() → プロパティ表示
+     *                           updateClaudeModel() → 保存ボタンにバインド
+     *                           checkProperties() → 設定確認ボタンにバインド
+     *
+     * 設計メモ:
+     *   localStorage は GAS のHTMLサンドボックス内で使用できないため、
+     *   セッションをまたぐ状態はすべてスプレッドシート側で保持する。
+     *   画面内の一時的な状態のみ、このファイルのモジュールスコープ変数で持つ。
+     */
+    
+    (function () {
+      'use strict';
+    
+      // ============================================================
+      // 定数
+      // ============================================================
+    
+      /** ビューID → ヘッダーに表示するタイトル */
+      var VIEW_TITLES = {
+        dashboard:  'ダッシュボード',
+        keywords:   'キーワード一覧',
+        references: '参考記事管理',
+        templates:  'テンプレート管理',
+        articles:   '記事一覧',
+        history:    '生成履歴',
+        settings:  '設定'
+      };
+
+      // T-20: 行ごとドロップダウンの選択肢キャッシュ（loadDropdownOptions で取得）
+      //   [{value: 名前, label: 表示名}, ...]
+      var referenceOptions = [];
+      var templateOptions  = [];
+    
+      /**
+       * シートのステータス値 → バッジのCSSクラス
+       * シート側の値が増えた場合はここに追加する（未知の値は既定でグレー表示）
+       */
+      var BADGE_CLASS = {
+        '未処理':   'badge-pending',
+        '生成中':   'badge-generating',
+        '完了':     'badge-done',
+        '投稿済み': 'badge-posted',
+        'エラー':   'badge-error'
+      };
+    
+      /** トーストの表示時間（ミリ秒） */
+      var TOAST_DURATION = 3000;
+    
+      /** 生成処理中フラグ。二重実行を防ぐ（ボタンのdisabledだけに頼らない） */
+      var isGenerating = false;
+    
+      /** 同じ警告メッセージを何度もトーストしないための記録 */
+      var shownWarnings = {};
+    
+      /**
+       * T-31: モデル選択プルダウンの初期値（保存前の変更判定に使う）
+       * getSettings() の結果で上書きされる
+       */
+      var originalModel = '';
+    
+      // ============================================================
+      // 汎用ヘルパー
+      // ============================================================
+    
+      /**
+       * XSS対策のためテキストをエスケープする
+       * シートの値をそのままinnerHTMLへ入れると、
+       * キーワードに <script> 等が入っていた場合に実行されてしまうため必須
+       *
+       * @param {*} value  任意の値
+       * @returns {string} エスケープ済み文字列
+       */
+      function escapeHtml(value) {
+        return String(value == null ? '' : value)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          // QA③🟢: シングルクォートもエスケープする。
+          //   現状の属性はすべて二重引用符なので実害はないが、
+          //   将来 title='...' のように書かれた瞬間に属性を抜け出せる穴になるため、
+          //   「エスケープ関数側で塞ぐ」方針にして書き方に依存しないようにする。
+          //   &apos; ではなく &#39; を使うのは、古いパーサでも確実に解釈されるため。
+          .replace(/'/g, '&#39;');
+      }
+    
+      /**
+       * トーストを表示する（3秒で自動的に消える）
+       * google.script.run は非同期のため、成功・失敗を必ずここで可視化する
+       * （サイレント失敗はユーザーが原因に気づけないため禁止）
+       *
+       * @param {string} message  表示するメッセージ
+       * @param {string} [type]   'success' | 'error' | 'info'
+       */
+      function showToast(message, type) {
+        var area = document.getElementById('toastArea');
+        if (!area) return;
+    
+        var icon = '';
+        if (type === 'success') {
+          icon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 10.5l4 4 8-8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+        } else if (type === 'error') {
+          icon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10" cy="10" r="8"/><path d="M10 6v5M10 14h.01" stroke-linecap="round"/></svg>';
+        } else {
+          icon = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="10" cy="10" r="8"/><path d="M10 9v5M10 6h.01" stroke-linecap="round"/></svg>';
+        }
+    
+        var toast = document.createElement('div');
+        // 'info' は既定の見た目（ネイビー）なのでクラスを付けない
+        toast.className = 'toast' + (type === 'success' || type === 'error' ? ' ' + type : '');
+        toast.innerHTML = icon + '<span>' + escapeHtml(message) + '</span>';
+        area.appendChild(toast);
+    
+        setTimeout(function () {
+          if (toast.parentNode) toast.parentNode.removeChild(toast);
+        }, TOAST_DURATION);
+    
+        return toast;
+      }
+    
+      /**
+       * ボタンをローディング状態にする / 解除する
+       * 二重送信を防ぐため、通信中は必ず disabled にする
+       *
+       * @param {HTMLElement} button   対象ボタン
+       * @param {boolean} isLoading    true でローディング開始
+       * @param {string} [loadingText] ローディング中に表示する文言
+       */
+      function setButtonLoading(button, isLoading, loadingText) {
+        if (!button) return;
+    
+        if (isLoading) {
+          // 元のHTMLを保持しておき、解除時に復元する
+          if (!button.dataset.originalHtml) {
+            button.dataset.originalHtml = button.innerHTML;
+          }
+          button.disabled = true;
+          var isDark = button.classList.contains('secondary') ||
+                       button.classList.contains('btn-outline');
+          button.innerHTML =
+            '<span class="quick-action-icon">' +
+            '<span class="spinner' + (isDark ? ' dark' : '') + '"></span>' +
+            escapeHtml(loadingText || '処理中...') +
+            '</span>';
+        } else {
+          button.disabled = false;
+          if (button.dataset.originalHtml) {
+            button.innerHTML = button.dataset.originalHtml;
+            delete button.dataset.originalHtml;
+          }
+        }
+      }
+    
+      /**
+       * ステータス文字列からバッジHTMLを組み立てる
+       *
+       * @param {string} status  シートのステータス値
+       * @returns {string} バッジのHTML
+       */
+      function buildBadge(status) {
+        var value = String(status || '').trim() || '未処理';
+        var cls;
+        // T-22: エラー系ステータス（「エラー：APIエラー」等の細分化含む）は共通で赤バッジ
+        // BADGE_CLASS の完全一致では細分化ステータスに対応できないため、前方一致で判定する
+        if (value.indexOf('エラー') === 0) {
+          cls = 'badge-error';
+        } else {
+          cls = BADGE_CLASS[value] || 'badge-pending';
+        }
+        return '<span class="badge ' + cls + '">' + escapeHtml(value) + '</span>';
+      }
+    
+      // ============================================================
+      // T-14: google.script.run 呼び出しの共通化
+      // ============================================================
+    
+      /**
+       * GAS のサーバー関数を呼び出す共通ラッパー
+       *
+       * この1関数に集約する理由:
+       *   withSuccessHandler / withFailureHandler は必ずセットで指定する必要があるが、
+       *   呼び出し箇所ごとに書くと片方の付け忘れ（＝サイレント失敗）が起きる。
+       *   ここを通せば失敗時に必ずエラートーストが出ることを保証できる。
+       *
+       * @param {string} functionName  GAS側の関数名（WebApp.gs で定義した関数）
+       * @param {Array} [args]         関数へ渡す引数の配列
+       * @param {Object} [handlers]    { onSuccess, onError, silent }
+       *          onSuccess : 成功時コールバック（結果を受け取る）
+       *          onError   : 失敗時コールバック（トースト表示後に呼ばれる）
+       *          silent    : true にすると失敗時のトーストを抑止する（裏側の取得処理用）
+       */
+      function callGas(functionName, args, handlers) {
+        var options = handlers || {};
+    
+        var runner = google.script.run
+          .withSuccessHandler(function (result) {
+            if (options.onSuccess) options.onSuccess(result);
+          })
+          .withFailureHandler(function (error) {
+            // GASから throw されたエラーは error.message にメッセージが入る
+            var message = (error && error.message) ? error.message : String(error);
+            if (!options.silent) {
+              // T-22: エラー時のユーザー行動を明示（画面上で次に何をすべきか分かるようにする）
+              // 個別の失敗ハンドラ（onError で silent 相当の自前トースト）を使う呼び出しには影響しない
+              showToast('エラーが発生しました: ' + message + '\n再試行してください。', 'error');
+            }
+            console.error('[callGas] ' + functionName + ' 失敗:', error);
+            if (options.onError) options.onError(error);
+          });
+    
+        // runner[functionName](...args) と同義。引数の個数が可変なので apply を使う
+        runner[functionName].apply(runner, args || []);
+      }
+    
+      // ============================================================
+      // 描画関数
+      // ============================================================
+    
+      /**
+       * ステータスカードの件数を反映する
+       * スケルトン（.skeleton）を数値テキストへ差し替える
+       *
+       * @param {Object} counts  { '未処理': n, '生成中': n, '完了': n, '投稿済み': n, 'エラー': n }
+       */
+      function renderCounts(counts) {
+        if (!counts) return;
+    
+        var map = {
+          countPending:    counts['未処理'],
+          countGenerating: counts['生成中'],
+          countDone:       counts['完了'],
+          countPosted:     counts['投稿済み']
+        };
+    
+        Object.keys(map).forEach(function (id) {
+          var el = document.getElementById(id);
+          if (!el) return;
+          el.classList.remove('skeleton');
+          el.textContent = String(map[id] == null ? 0 : map[id]);
+        });
+    
+        // エラーが1件以上ある場合だけ警告バナーを出す
+        var errorCount = counts['エラー'] || 0;
+        var banner     = document.getElementById('errorBanner');
+        var bannerText = document.getElementById('errorBannerText');
+        if (banner && bannerText) {
+          if (errorCount > 0) {
+            bannerText.textContent =
+              '生成に失敗したキーワードが ' + errorCount + ' 件あります。' +
+              'スプレッドシートの実行ログでエラー内容を確認してください。';
+            banner.classList.add('show');
+          } else {
+            banner.classList.remove('show');
+          }
+        }
+      }
+    
+      /**
+       * 生成履歴テーブルを描画する
+       *
+       * @param {Array<Object>} rows  [{ keyword, status, updatedAt }, ...]
+       */
+      function renderHistory(rows) {
+        var tbody = document.getElementById('historyTableBody');
+        if (!tbody) return;
+    
+        if (!rows || rows.length === 0) {
+          tbody.innerHTML =
+            '<tr><td class="empty-row" colspan="3">' +
+            'キーワードがまだ登録されていません。' +
+            '</td></tr>';
+          return;
+        }
+    
+        tbody.innerHTML = rows
+          .map(function (row) {
+            return (
+              '<tr>' +
+              '<td class="cell-keyword" title="' + escapeHtml(row.keyword) + '">' +
+              escapeHtml(row.keyword) +
+              '</td>' +
+              '<td>' + buildBadge(row.status) + '</td>' +
+              '<td>' + escapeHtml(row.updatedAt || '—') + '</td>' +
+              '</tr>'
+            );
+          })
+          .join('');
+      }
+    
+      /**
+       * サイドバーのAPIステータス表示を更新する
+       *
+       * @param {string} elementId  'apiStatusClaude' | 'apiStatusWordPress'
+       * @param {boolean} isOk      疎通OKかどうか
+       * @param {string} [label]    表示文言（省略時は 正常 / エラー）
+       */
+      function renderApiStatus(elementId, isOk, label) {
+        var el = document.getElementById(elementId);
+        if (!el) return;
+        el.classList.remove('is-checking', 'is-ng');
+        if (!isOk) el.classList.add('is-ng');
+        el.innerHTML =
+          '<span class="dot"></span> ' + escapeHtml(label || (isOk ? '正常' : 'エラー'));
+      }
+    
+      // ============================================================
+      // T-14: データ取得
+      // ============================================================
+    
+      /**
+       * ダッシュボードの件数と履歴を取得して反映する
+       * 件数と履歴は1回の往復でまとめて取得する（getDashboardData）
+       *
+       * @param {Object} [options]  { silent: true で失敗トーストを抑止 }
+       */
+      function loadDashboard(options) {
+        var opts = options || {};
+    
+        callGas('getDashboardData', [], {
+          silent: opts.silent,
+          onSuccess: function (data) {
+            if (!data) return;
+            renderCounts(data.counts);
+            renderHistory(data.history);
+    
+            // サーバー側からの構成不備の警告（例: 「更新日時」列が未追加）
+            // 同じ内容を毎回出すとうるさいので、セッション中1回だけ表示する
+            (data.warnings || []).forEach(function (warning) {
+              if (shownWarnings[warning]) return;
+              shownWarnings[warning] = true;
+              showToast(warning, 'info');
+            });
+          },
+          onError: function () {
+            // 取得に失敗しても「読み込み中...」のまま固まらないようにする
+            var tbody = document.getElementById('historyTableBody');
+            if (tbody) {
+              tbody.innerHTML =
+                '<tr><td class="empty-row" colspan="3">' +
+                'データを取得できませんでした。更新ボタンで再試行してください。' +
+                '</td></tr>';
+            }
+          }
+        });
+      }
+    
+      /**
+       * サイドバーのAPIステータスを取得して反映する
+       * WordPressへの疎通確認を含むため、ダッシュボードの表示とは分けて非同期に行う
+       * （疎通が遅くても件数表示を待たせないため）
+       */
+      function loadConnectionStatus() {
+        callGas('getConnectionStatus', [], {
+          silent: true, // 失敗しても画面上のステータス表示で伝わるためトーストは出さない
+          onSuccess: function (status) {
+            if (!status) return;
+            renderApiStatus('apiStatusClaude', status.claude.ok, status.claude.label);
+            renderApiStatus('apiStatusWordPress', status.wordpress.ok, status.wordpress.label);
+          },
+          onError: function () {
+            renderApiStatus('apiStatusClaude', false, '確認失敗');
+            renderApiStatus('apiStatusWordPress', false, '確認失敗');
+          }
+        });
+      }
+    
+      /**
+       * クイックアクション「新しい記事を生成」の処理
+       *
+       * 流れ:
+       *   押下 → ボタンdisabled + スピナー → 生成（20〜60秒）
+       *     成功 → ボタン復帰 + 成功トースト + 件数と履歴を再取得
+       *     失敗 → ボタン復帰 + エラートースト（callGasが自動で出す）
+       *
+       * @param {HTMLElement} button  押されたボタン
+       */
+      function handleQuickGenerate(button) {
+        // 二重実行防止（連打・別ボタン経由の同時実行を防ぐ）
+        if (isGenerating) {
+          showToast('別の記事を生成中です。完了までお待ちください。', 'info');
+          return;
+        }
+    
+        isGenerating = true;
+        setButtonLoading(button, true, '生成中...');
+        showToast('記事を生成しています。20〜60秒ほどかかります。', 'info');
+    
+        callGas('generateNextPendingArticle', [], {
+          onSuccess: function (result) {
+            isGenerating = false;
+            setButtonLoading(button, false);
+            showToast(
+              '「' + (result && result.keyword ? result.keyword : '記事') +
+              '」の下書きを作成しました。',
+              'success'
+            );
+            // 完了後にステータスカードと履歴を再取得して差分を反映する
+            loadDashboard();
+          },
+          onError: function () {
+            // エラートーストは callGas 側で表示済み。ここでは状態の後始末のみ行う
+            isGenerating = false;
+            setButtonLoading(button, false);
+            // 失敗でもステータスは「エラー」に変わっているため件数を取り直す
+            loadDashboard({ silent: true });
+          }
+        });
+      }
+    
+      // ============================================================
+      // T-15: キーワード一覧
+      // ============================================================
+    
+      /**
+       * キーワード追加フォームの開閉を切り替える
+       *
+       * @param {boolean} open  true で開く
+       */
+      function toggleKeywordForm(open) {
+        var wrap = document.getElementById('keywordFormWrap');
+        var btn  = document.getElementById('toggleFormBtn');
+        if (!wrap) return;
+    
+        wrap.classList.toggle('open', open);
+    
+        // 開いているときはボタンの文言を「閉じる」に変える（状態が分かるように）
+        if (btn) {
+          btn.innerHTML = open
+            ? '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l10 10M13 3L3 13"/></svg>閉じる'
+            : '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 2v12M2 8h12"/></svg>キーワードを追加';
+        }
+    
+        if (open) {
+          var input = document.getElementById('fKeyword');
+          if (input) input.focus();
+        } else {
+          clearKeywordFormError();
+        }
+      }
+    
+      /** キーワード入力欄のエラー表示を消す */
+      function clearKeywordFormError() {
+        var field = document.getElementById('fieldKeyword');
+        if (field) field.classList.remove('has-error');
+      }
+    
+      /**
+       * キーワード入力欄にエラーを表示する
+       *
+       * @param {string} message  表示するメッセージ
+       */
+      function showKeywordFormError(message) {
+        var field   = document.getElementById('fieldKeyword');
+        var errorEl = document.getElementById('fKeywordError');
+        if (errorEl) errorEl.textContent = message;
+        if (field) field.classList.add('has-error');
+        var input = document.getElementById('fKeyword');
+        if (input) input.focus();
+      }
+    
+      /** 追加フォームの入力値をすべて空にする */
+      function resetKeywordForm() {
+        ['fKeyword', 'fSubKeyword', 'fSearchIntent'].forEach(function (id) {
+          var el = document.getElementById(id);
+          if (el) el.value = '';
+        });
+        clearKeywordFormError();
+      }
+    
+      /**
+       * キーワード一覧テーブルを描画する
+       *
+       * @param {Array<Object>} rows  [{rowIndex, keyword, subKeyword, status, updatedAt, wpUrl}, ...]
+       */
+      function renderKeywords(rows) {
+        var tbody = document.getElementById('keywordTableBody');
+        var chip  = document.getElementById('keywordCount');
+        // T-23追加: 900px以下で表示するカード一覧のコンテナ
+        var cardList = document.getElementById('keywordCardList');
+        if (!tbody) return;
+
+        if (chip) chip.textContent = (rows ? rows.length : 0) + '件';
+
+        var EMPTY_MESSAGE = 'キーワードが登録されていません。上のボタンから追加してください。';
+
+        if (!rows || rows.length === 0) {
+          tbody.innerHTML =
+            '<tr><td class="empty-row" colspan="7">' + EMPTY_MESSAGE + '</td></tr>';
+          if (cardList) {
+            cardList.innerHTML = '<div class="keyword-cards-empty">' + EMPTY_MESSAGE + '</div>';
+          }
+          return;
+        }
+
+        // T-23追加: テーブル行とカードを「同じデータ・同じ組み立て結果」から作る。
+        // 操作ボタンとドロップダウンのHTMLは1回だけ組み立てて両方で使い回す（DRY）
+        var cardsHtml = [];
+
+        tbody.innerHTML = rows
+          .map(function (row) {
+            // 操作列: 「未処理」の行だけ生成ボタンを出す。
+            // それ以外は状態に応じた説明を出し、誤操作（再生成による二重投稿）を防ぐ
+            var action;
+            if (row.status === '未処理') {
+              action =
+                '<button class="btn btn-primary btn-sm js-generate-row" ' +
+                'data-row="' + escapeHtml(String(row.rowIndex)) + '" ' +
+                'data-keyword="' + escapeHtml(row.keyword) + '">生成する</button>';
+            } else if (row.status === '生成中') {
+              action = '<span class="cell-note">生成中...</span>';
+            } else if (row.status.indexOf('エラー') === 0) {
+              // T-22: エラー系ステータス（「エラー：APIエラー」「エラー：WP保存失敗」等）は
+              // 再試行ボタンを出す。既存の js-generate-row クラスを流用するので
+              // click ハンドラの変更は不要（同じ handleRowGenerate が呼ばれる）
+              action =
+                '<button class="btn-retry js-generate-row" ' +
+                'data-row="' + escapeHtml(String(row.rowIndex)) + '" ' +
+                'data-keyword="' + escapeHtml(row.keyword) + '">⚠️ 再試行</button>';
+            } else if (row.wpUrl) {
+              action =
+                '<a class="wp-link" href="' + escapeHtml(row.wpUrl) + '" target="_blank" rel="noopener noreferrer">' +
+                '下書きを開く</a>';
+            } else {
+              action = '<span class="cell-note">—</span>';
+            }
+
+            // T-20: 参考記事・テンプレート ドロップダウン
+            var refSelectHtml = buildRowSelect_(
+              'js-row-reference-select', row.rowIndex, referenceOptions, row.referenceName
+            );
+            var tplSelectHtml = buildRowSelect_(
+              'js-row-template-select', row.rowIndex, templateOptions, row.templateName
+            );
+
+            // T-23追加: 同じ材料でカード版も組み立てておく（描画は下でまとめて行う）
+            cardsHtml.push(buildKeywordCard_(row, action, refSelectHtml, tplSelectHtml));
+
+            return (
+              '<tr data-row="' + escapeHtml(String(row.rowIndex)) + '">' +
+              '<td class="cell-keyword" title="' + escapeHtml(row.keyword) + '">' +
+              escapeHtml(row.keyword) + '</td>' +
+              '<td class="cell-sub" title="' + escapeHtml(row.subKeyword) + '">' +
+              escapeHtml(row.subKeyword || '—') + '</td>' +
+              '<td class="cell-select">' + refSelectHtml + '</td>' +
+              '<td class="cell-select">' + tplSelectHtml + '</td>' +
+              '<td class="js-status-cell">' + buildBadge(row.status) + '</td>' +
+              '<td class="cell-date">' + escapeHtml(row.updatedAt || '—') + '</td>' +
+              '<td class="col-action">' + action + '</td>' +
+              '</tr>'
+            );
+          })
+          .join('');
+
+        if (cardList) cardList.innerHTML = cardsHtml.join('');
+      }
+
+      /**
+       * T-23追加: キーワード1件分のカードHTMLを組み立てる（900px以下で表示）
+       *
+       * テーブルと同じ data-row / クラス名（js-generate-row, js-row-*-select,
+       * js-status-cell）を使う。こうすることで、イベント委譲のハンドラも
+       * ステータス更新処理もテーブル用のものをそのまま共用できる。
+       *
+       * id属性は付けない（テーブルと二重描画されるため、IDの重複を避ける）
+       *
+       * @param {Object} row             キーワード1件分のデータ
+       * @param {string} actionHtml      操作ボタンのHTML（テーブルと共通のものを渡す）
+       * @param {string} refSelectHtml   参考記事ドロップダウンのHTML（同上）
+       * @param {string} tplSelectHtml   テンプレートドロップダウンのHTML（同上）
+       * @returns {string} カード1枚分のHTML
+       */
+      function buildKeywordCard_(row, actionHtml, refSelectHtml, tplSelectHtml) {
+        return (
+          '<div class="keyword-card" data-row="' + escapeHtml(String(row.rowIndex)) + '">' +
+
+            // ① キーワード（大）とサブキーワード（小・グレー）
+            '<div class="keyword-card-title">' + escapeHtml(row.keyword) + '</div>' +
+            '<div class="keyword-card-sub">' + escapeHtml(row.subKeyword || '—') + '</div>' +
+
+            // ② ステータスバッジ + 更新日時
+            '<div class="keyword-card-meta">' +
+              '<span class="js-status-cell">' + buildBadge(row.status) + '</span>' +
+              '<span class="keyword-card-date">' + escapeHtml(row.updatedAt || '—') + '</span>' +
+            '</div>' +
+
+            // ③ 参考記事・テンプレートのドロップダウン（縦積み）
+            '<div class="keyword-card-selects">' +
+              '<div class="keyword-card-field">' +
+                '<span class="keyword-card-label">参考記事</span>' + refSelectHtml +
+              '</div>' +
+              '<div class="keyword-card-field">' +
+                '<span class="keyword-card-label">テンプレート</span>' + tplSelectHtml +
+              '</div>' +
+            '</div>' +
+
+            // ④ アクション（カード最下部・常に見える位置）
+            '<div class="keyword-card-actions">' + actionHtml + '</div>' +
+          '</div>'
+        );
+      }
+
+      /**
+       * T-20: 行ごとドロップダウンの HTML を組み立てる（renderKeywords 内部ヘルパー）
+       *
+       * @param {string} className     onchange 委譲用のクラス名（js-row-reference-select など）
+       * @param {number} rowIndex      対象行番号
+       * @param {Array<{value,label}>} options  選択肢配列
+       * @param {string} currentValue  現在選択されている値（空文字ならデフォルト選択）
+       * @returns {string} <select>...</select> の HTML 文字列
+       */
+      function buildRowSelect_(className, rowIndex, options, currentValue) {
+        var current = currentValue || '';
+        // 先頭に「デフォルト（未選択）」オプション（value="" で保存側は空扱い）
+        var optionsHtml =
+          '<option value=""' + (current === '' ? ' selected' : '') +
+          '>デフォルト（未選択）</option>';
+        var currentInOptions = false;
+        for (var i = 0; i < options.length; i++) {
+          var opt      = options[i];
+          var selected = (opt.value === current) ? ' selected' : '';
+          if (opt.value === current) currentInOptions = true;
+          optionsHtml +=
+            '<option value="' + escapeHtml(opt.value) + '"' + selected + '>' +
+            escapeHtml(opt.label) + '</option>';
+        }
+        // 現在値がオプションに存在しない場合（T-18/T-19 で削除された名前がキーワード側に残る）に備え、
+        // 「(削除済み)」ラベル付きで末尾に追加する。表示と実データの乖離を防ぐバグ予防措置。
+        if (current !== '' && !currentInOptions) {
+          optionsHtml +=
+            '<option value="' + escapeHtml(current) + '" selected>' +
+            escapeHtml(current) + '（削除済み・変更すると失われます）</option>';
+        }
+        return (
+          '<select class="row-select ' + className + '" ' +
+          'data-row="' + escapeHtml(String(rowIndex)) + '" ' +
+          'data-original="' + escapeHtml(current) + '">' +
+          optionsHtml +
+          '</select>'
+        );
+      }
+    
+      /**
+       * キーワード一覧を取得して描画する
+       * キーワード一覧ビューを開いたとき・追加や生成が完了したときに呼ぶ
+       */
+      function loadKeywords() {
+        var tbody = document.getElementById('keywordTableBody');
+        if (tbody) {
+          tbody.innerHTML =
+            '<tr><td class="loading-row" colspan="7">' +
+            '<span class="spinner dark"></span>読み込み中...</td></tr>';
+        }
+
+        // T-20: ドロップダウン選択肢 → 一覧データ の順で取得
+        // オプションが未取得だと renderKeywords でドロップダウンが空になるため、先に必ず取得する
+        loadDropdownOptions(function () {
+          callGas('getKeywordList', [], {
+            onSuccess: function (data) {
+              if (!data) return;
+              renderKeywords(data.rows);
+
+              // 「更新日時」列が無いと日時が常に「—」になるため、原因を画面で案内する
+              var notice     = document.getElementById('keywordNotice');
+              var noticeText = document.getElementById('keywordNoticeText');
+              if (notice && noticeText) {
+                if (data.hasUpdatedAt === false) {
+                  noticeText.textContent =
+                    'シートに「更新日時」列がありません。スプレッドシートのメニュー' +
+                    '「記事生成ツール → ②シート構造を最新に更新」を実行すると日時が記録されます。';
+                  notice.classList.add('show');
+                } else {
+                  notice.classList.remove('show');
+                }
+              }
+            },
+            onError: function () {
+              if (tbody) {
+                tbody.innerHTML =
+                  '<tr><td class="empty-row" colspan="7">' +
+                  'データを取得できませんでした。更新ボタンで再試行してください。' +
+                  '</td></tr>';
+              }
+            }
+          });
+        });
+      }
+
+      /**
+       * T-20: 行ごとドロップダウン用の選択肢（参考記事・テンプレート）を
+       * サーバーから取得してモジュール変数にキャッシュする
+       *
+       * キーワード一覧ビューを開くたびに呼ぶ（T-18/T-19 で追加・削除された分が即反映される）
+       * 失敗時は空配列にフォールバックし、ドロップダウンは「デフォルト（未選択）」のみになる
+       *
+       * @param {Function} [callback]  取得完了時に呼ぶ（成功/失敗どちらでも呼ばれる）
+       */
+      function loadDropdownOptions(callback) {
+        // getTemplateList を呼ぶクロージャ（getReferenceList の成功・失敗どちらからも呼ぶ）
+        var fetchTemplates = function () {
+          callGas('getTemplateList', [], {
+            silent: true,
+            onSuccess: function (data) {
+              templateOptions = (data && data.rows)
+                ? data.rows.map(function (r) { return { value: r.name, label: r.name }; })
+                : [];
+              if (callback) callback();
+            },
+            onError: function () {
+              templateOptions = [];
+              if (callback) callback();
+            }
+          });
+        };
+
+        callGas('getReferenceList', [], {
+          silent: true,
+          onSuccess: function (data) {
+            referenceOptions = (data && data.rows)
+              ? data.rows.map(function (r) { return { value: r.name, label: r.name }; })
+              : [];
+            fetchTemplates();
+          },
+          onError: function () {
+            referenceOptions = [];
+            fetchTemplates();
+          }
+        });
+      }
+    
+      /**
+       * キーワード追加フォームの送信処理
+       *
+       * @param {HTMLElement} button  送信ボタン
+       */
+      function handleAddKeyword(button) {
+        var keyword      = (document.getElementById('fKeyword')      || {}).value || '';
+        var subKeyword   = (document.getElementById('fSubKeyword')   || {}).value || '';
+        var searchIntent = (document.getElementById('fSearchIntent') || {}).value || '';
+    
+        // 画面側バリデーション（サーバー側でも同じ検証をしている）
+        if (!keyword.trim()) {
+          showKeywordFormError('キーワードを入力してください。');
+          return;
+        }
+        clearKeywordFormError();
+    
+        setButtonLoading(button, true, '追加中...');
+    
+        callGas('addKeyword', [{
+          keyword: keyword.trim(),
+          subKeyword: subKeyword.trim(),
+          searchIntent: searchIntent.trim()
+        }], {
+          onSuccess: function (result) {
+            setButtonLoading(button, false);
+            resetKeywordForm();
+            toggleKeywordForm(false);
+            showToast(
+              '「' + (result && result.keyword ? result.keyword : keyword.trim()) +
+              '」を追加しました。',
+              'success'
+            );
+            // 一覧とダッシュボードの件数を最新化する
+            loadKeywords();
+            loadDashboard({ silent: true });
+          },
+          onError: function () {
+            // エラートーストは callGas 側で表示済み
+            setButtonLoading(button, false);
+          }
+        });
+      }
+    
+      /**
+       * 一覧の行ごとの「生成する」ボタンの処理
+       *
+       * 同時生成は対象外の設計のため、実行中はすべての生成ボタンを無効化する
+       *
+       * @param {HTMLElement} button   押されたボタン
+       * @param {number} rowIndex      対象のシート行番号
+       * @param {string} keyword       対象キーワード（トースト表示用）
+       */
+      function handleRowGenerate(button, rowIndex, keyword) {
+        if (isGenerating) {
+          showToast('別の記事を生成中です。完了までお待ちください。', 'info');
+          return;
+        }
+    
+        isGenerating = true;
+        setButtonLoading(button, true, '生成中...');
+        setAllGenerateButtonsDisabled(true);
+    
+        // 対象行のステータス表示を即座に「生成中」へ変える（体感の反応を良くするため）
+        // T-23追加: テーブル行とカードの両方に同じ行が存在するため querySelectorAll で
+        // 両方を更新する（単数の querySelector だと片方だけ古い表示のまま残る）
+        var statusCells = document.querySelectorAll(
+          '#keywordTableBody tr[data-row="' + rowIndex + '"] .js-status-cell, ' +
+          '#keywordCardList [data-row="' + rowIndex + '"] .js-status-cell'
+        );
+        for (var s = 0; s < statusCells.length; s++) {
+          statusCells[s].innerHTML = buildBadge('生成中');
+        }
+    
+        showToast('記事を生成しています。20〜60秒ほどかかります。', 'info');
+    
+        callGas('generateArticleForRow', [rowIndex], {
+          onSuccess: function () {
+            isGenerating = false;
+            setAllGenerateButtonsDisabled(false);
+            showToast('記事を生成しWordPressに保存しました', 'success');
+            // 再取得することで、対象行のステータス・更新日時・下書きリンクが揃って更新される
+            loadKeywords();
+            loadDashboard({ silent: true });
+          },
+          onError: function () {
+            // エラートーストは callGas 側で表示済み。表示を実データに戻す
+            isGenerating = false;
+            setAllGenerateButtonsDisabled(false);
+            loadKeywords();
+            loadDashboard({ silent: true });
+          }
+        });
+      }
+    
+      /**
+       * 一覧内のすべての「生成する」ボタンの有効・無効を切り替える
+       * 同時生成を防ぐため、1件の生成中は他の行も押せないようにする
+       *
+       * @param {boolean} disabled
+       */
+      function setAllGenerateButtonsDisabled(disabled) {
+        var buttons = document.querySelectorAll('.js-generate-row');
+        for (var i = 0; i < buttons.length; i++) {
+          // ローディング中のボタンは setButtonLoading が管理するため触らない
+          if (buttons[i].dataset.originalHtml) continue;
+          buttons[i].disabled = disabled;
+        }
+      }
+    
+      // ============================================================
+      // T-20: 行ごとドロップダウンの変更ハンドラ
+      // ============================================================
+
+      /** 参考記事ドロップダウンの変更を受ける（bindEvents から呼ばれる） */
+      function handleReferenceSelectChange(select) {
+        handleRowSelectChange_(select, 'reference');
+      }
+
+      /** テンプレートドロップダウンの変更を受ける（bindEvents から呼ばれる） */
+      function handleTemplateSelectChange(select) {
+        handleRowSelectChange_(select, 'template');
+      }
+
+      /**
+       * ドロップダウン変更の共通処理（参考記事・テンプレート両対応）
+       *
+       * 更新は updateKeywordReferences で D/E 列を一度に上書きするため、
+       * 変更されなかった側の select の現在値も一緒に送る（片方のクリアを防ぐ）
+       *
+       * @param {HTMLSelectElement} select        変更された select 要素
+       * @param {'reference'|'template'} which    どちらの select が変更されたか
+       */
+      function handleRowSelectChange_(select, which) {
+        var row      = Number(select.getAttribute('data-row'));
+        var original = select.getAttribute('data-original') || '';
+        var newValue = select.value || '';
+
+        if (row < 2) return;
+        if (newValue === original) return; // 変わっていなければ何もしない
+
+        // 同じ行の両ドロップダウンを取得し、片方のクリアを防ぐため両方の現在値を送る
+        // T-23追加: カード側の select は <tr> の中にないため closest('tr') では見つからない。
+        // 見つからないまま送ると相方の値が空文字で上書きされ、設定が消える。
+        // テーブル行・カードの両方が持つ data-row を目印にする。
+        // ※ select 自身も data-row を持つため、closest は必ず親要素から始める
+        var container = select.parentElement
+          ? select.parentElement.closest('[data-row]')
+          : null;
+        var refSelect = container ? container.querySelector('.js-row-reference-select') : null;
+        var tplSelect = container ? container.querySelector('.js-row-template-select')  : null;
+        var refValue  = (which === 'reference') ? newValue : (refSelect ? refSelect.value : '');
+        var tplValue  = (which === 'template')  ? newValue : (tplSelect ? tplSelect.value : '');
+
+        // 保存中は両方の select を disabled にして連打を防ぐ
+        if (refSelect) refSelect.disabled = true;
+        if (tplSelect) tplSelect.disabled = true;
+
+        callGas('updateKeywordReferences', [row, refValue, tplValue], {
+          silent: true, // 失敗時はロールバック処理で自前メッセージを出す
+          onSuccess: function () {
+            // T-23追加: 同じ行はテーブルとカードに二重で存在する。
+            // 操作していない方の表示も揃えないと、画面幅が900pxをまたいだとき
+            // （タブレットの回転など）に古い値が表示されてしまう
+            syncRowSelects_(row, refValue, tplValue);
+
+            if (refSelect) {
+              refSelect.disabled = false;
+              refSelect.setAttribute('data-original', refValue);
+            }
+            if (tplSelect) {
+              tplSelect.disabled = false;
+              tplSelect.setAttribute('data-original', tplValue);
+            }
+            showToast('✅ 保存しました', 'success');
+          },
+          onError: function (error) {
+            var message = (error && error.message) ? error.message : String(error);
+            // ロールバック：変更された select を保存前の値に戻す
+            select.value = original;
+            if (refSelect) refSelect.disabled = false;
+            if (tplSelect) tplSelect.disabled = false;
+            showToast('保存に失敗しました: ' + message, 'error');
+          }
+        });
+      }
+
+      /**
+       * T-23追加: 同じ行のドロップダウン（テーブル版・カード版）の表示を揃える
+       *
+       * 保存が成功した値を、その行のすべての select に反映する。
+       * data-original も更新しないと、次回の変更検知（値が変わったかの比較）が
+       * 古い値を基準にしてしまうため、両方を同時に更新する。
+       *
+       * @param {number} rowIndex  対象のシート行番号
+       * @param {string} refValue  保存後の参考記事名
+       * @param {string} tplValue  保存後のテンプレート名
+       */
+      function syncRowSelects_(rowIndex, refValue, tplValue) {
+        var pairs = [
+          { cls: 'js-row-reference-select', value: refValue },
+          { cls: 'js-row-template-select',  value: tplValue }
+        ];
+
+        pairs.forEach(function (pair) {
+          var selects = document.querySelectorAll(
+            'select.' + pair.cls + '[data-row="' + rowIndex + '"]'
+          );
+          for (var i = 0; i < selects.length; i++) {
+            // 選択肢に無い値（削除済みの名前など）は反映できないため、存在確認してから代入する
+            if (selects[i].querySelector('option[value="' + CSS.escape(pair.value) + '"]')) {
+              selects[i].value = pair.value;
+            }
+            selects[i].setAttribute('data-original', pair.value);
+          }
+        });
+      }
+
+      // ============================================================
+      // T-18: 参考記事管理（一覧・追加・削除）
+      // ============================================================
+
+      /**
+       * 参考記事フォームの開閉を切り替える
+       *
+       * @param {boolean} open  true で開く
+       */
+      function toggleReferenceForm(open) {
+        var wrap = document.getElementById('referenceFormWrap');
+        var btn  = document.getElementById('toggleReferenceFormBtn');
+        if (!wrap) return;
+
+        wrap.classList.toggle('open', open);
+
+        if (btn) {
+          btn.innerHTML = open
+            ? '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l10 10M13 3L3 13"/></svg>閉じる'
+            : '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 2v12M2 8h12"/></svg>参考記事を追加';
+        }
+
+        if (open) {
+          var input = document.getElementById('fReferenceName');
+          if (input) input.focus();
+        } else {
+          clearReferenceFormError();
+        }
+      }
+
+      /** 参考記事フォームの両フィールドのエラー表示を消す */
+      function clearReferenceFormError() {
+        var nameField    = document.getElementById('fieldReferenceName');
+        var contentField = document.getElementById('fieldReferenceContent');
+        if (nameField)    nameField.classList.remove('has-error');
+        if (contentField) contentField.classList.remove('has-error');
+      }
+
+      /**
+       * 参考記事フォームの指定フィールドにエラーを表示する
+       *
+       * @param {'name'|'content'} which   'name' なら記事名 / 'content' なら本文
+       * @param {string} message           表示するメッセージ
+       */
+      function showReferenceFormError(which, message) {
+        var isName  = (which === 'name');
+        var fieldId = isName ? 'fieldReferenceName'   : 'fieldReferenceContent';
+        var errorId = isName ? 'fReferenceNameError'  : 'fReferenceContentError';
+        var inputId = isName ? 'fReferenceName'       : 'fReferenceContent';
+
+        var errorEl = document.getElementById(errorId);
+        var fieldEl = document.getElementById(fieldId);
+        var inputEl = document.getElementById(inputId);
+        if (errorEl) errorEl.textContent = message;
+        if (fieldEl) fieldEl.classList.add('has-error');
+        if (inputEl) inputEl.focus();
+      }
+
+      /** 参考記事フォームの入力値をすべて空にする */
+      function resetReferenceForm() {
+        ['fReferenceName', 'fReferenceContent'].forEach(function (id) {
+          var el = document.getElementById(id);
+          if (el) el.value = '';
+        });
+        clearReferenceFormError();
+      }
+
+      /**
+       * 参考記事一覧テーブルを描画する
+       *
+       * デフォルト行（isDefault: true）:
+       *   - 記事名の前に「デフォルト」バッジを表示
+       *   - 削除ボタンは表示せず「—」を出す（案X UI無効化・サーバー側でも拒否する多層防御）
+       *
+       * @param {Array<Object>} rows  [{rowIndex, name, contentPreview, contentLength, isDefault}, ...]
+       */
+      function renderReferences(rows) {
+        var tbody = document.getElementById('referenceTableBody');
+        var chip  = document.getElementById('referenceCount');
+        if (!tbody) return;
+
+        if (chip) chip.textContent = (rows ? rows.length : 0) + '件';
+
+        if (!rows || rows.length === 0) {
+          tbody.innerHTML =
+            '<tr><td class="empty-row" colspan="4">' +
+            '参考記事が登録されていません。上のボタンから追加してください。' +
+            '</td></tr>';
+          return;
+        }
+
+        tbody.innerHTML = rows
+          .map(function (row) {
+            // 記事名セル: デフォルト行はバッジを付ける
+            var nameHtml = row.isDefault
+              ? '<span class="badge-default">デフォルト</span>' + escapeHtml(row.name)
+              : escapeHtml(row.name);
+
+            // 操作セル: デフォルト行は削除不可（案X 多層防御・UI側でも表示しない）
+            var actionHtml;
+            if (row.isDefault) {
+              actionHtml =
+                '<span class="cell-no-action" title="デフォルト参考記事は削除できません">—</span>';
+            } else {
+              actionHtml =
+                '<button class="btn-danger js-delete-reference" type="button" ' +
+                'data-row="' + escapeHtml(String(row.rowIndex)) + '" ' +
+                'data-name="' + escapeHtml(row.name) + '">' +
+                '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">' +
+                '<path d="M2 3h8M5 5v4M7 5v4M3 3l.5 7a1 1 0 001 1h3a1 1 0 001-1L9 3M4.5 3V2a1 1 0 011-1h1a1 1 0 011 1v1"/>' +
+                '</svg>削除</button>';
+            }
+
+            return (
+              '<tr data-row="' + escapeHtml(String(row.rowIndex)) + '">' +
+              '<td class="cell-ref-name" title="' + escapeHtml(row.name) + '">' + nameHtml + '</td>' +
+              '<td class="cell-ref-preview" title="' + escapeHtml(row.contentPreview) + '">' +
+              escapeHtml(row.contentPreview || '—') + '</td>' +
+              '<td class="cell-ref-length">' + escapeHtml(String(row.contentLength)) + '文字</td>' +
+              '<td class="col-action">' + actionHtml + '</td>' +
+              '</tr>'
+            );
+          })
+          .join('');
+      }
+
+      /** 参考記事一覧を取得して描画する */
+      function loadReferences() {
+        var tbody = document.getElementById('referenceTableBody');
+        if (tbody) {
+          tbody.innerHTML =
+            '<tr><td class="loading-row" colspan="4">' +
+            '<span class="spinner dark"></span>読み込み中...</td></tr>';
+        }
+
+        callGas('getReferenceList', [], {
+          onSuccess: function (data) {
+            if (!data) return;
+            renderReferences(data.rows);
+          },
+          onError: function () {
+            if (tbody) {
+              tbody.innerHTML =
+                '<tr><td class="empty-row" colspan="4">' +
+                'データを取得できませんでした。更新ボタンで再試行してください。' +
+                '</td></tr>';
+            }
+          }
+        });
+      }
+
+      /**
+       * 参考記事追加フォームの送信処理
+       *
+       * silent: true にする理由：
+       *   サーバー側の必須/重複エラーはトーストではなく該当フィールドに表示したい。
+       *   callGas がデフォルトで出す汎用トーストを抑止し、onError で自前ハンドリングする。
+       *
+       * @param {HTMLElement} button  送信ボタン
+       */
+      function handleAddReference(button) {
+        var name    = (document.getElementById('fReferenceName')    || {}).value || '';
+        var content = (document.getElementById('fReferenceContent') || {}).value || '';
+
+        // 画面側バリデーション（サーバー側でも同じ検証をしている）
+        if (!name.trim()) {
+          showReferenceFormError('name', '記事名を入力してください。');
+          return;
+        }
+        if (!content.trim()) {
+          showReferenceFormError('content', '記事本文を入力してください。');
+          return;
+        }
+        clearReferenceFormError();
+
+        setButtonLoading(button, true, '登録中...');
+
+        callGas('addReference', [{ name: name.trim(), content: content }], {
+          silent: true, // フィールドエラーで扱うため汎用トーストを抑止
+          onSuccess: function (result) {
+            setButtonLoading(button, false);
+            showToast('参考記事「' + result.name + '」を登録しました。', 'success');
+            resetReferenceForm();
+            toggleReferenceForm(false);
+            loadReferences();
+          },
+          onError: function (error) {
+            setButtonLoading(button, false);
+            var message = (error && error.message) ? error.message : String(error);
+            if (message.indexOf('同名の参考記事') !== -1) {
+              showReferenceFormError('name', message);
+            } else if (message.indexOf('記事本文') !== -1) {
+              showReferenceFormError('content', message);
+            } else if (message.indexOf('記事名') !== -1) {
+              showReferenceFormError('name', message);
+            } else {
+              // 予期しない失敗（シート欠落など）は汎用トーストで通知
+              showToast('登録に失敗しました: ' + message, 'error');
+            }
+          }
+        });
+      }
+
+      /**
+       * 参考記事の削除ハンドラー（テーブルの削除ボタンから呼ぶ）
+       *
+       * @param {HTMLElement} button    クリックされた削除ボタン
+       * @param {number}      rowIndex  対象行番号（2以上）
+       * @param {string}      name      対象記事名（確認ダイアログとログ用）
+       */
+      function handleDeleteReference(button, rowIndex, name) {
+        // ブラウザ標準 confirm で確認（GAS Webアプリで問題なく使える）
+        // 削除しても記事生成は継続する（Prompt.gs が自動フォールバック）旨も一言添える
+        var ok = window.confirm(
+          '参考記事「' + name + '」を削除します。\n\n' +
+          'この記事名を使っているキーワードは、次回の生成時に自動でデフォルトへ切り替わります。\n' +
+          '削除してよろしいですか？'
+        );
+        if (!ok) return;
+
+        setButtonLoading(button, true, '削除中...');
+
+        callGas('deleteReference', [rowIndex], {
+          onSuccess: function (result) {
+            showToast('参考記事「' + result.name + '」を削除しました。', 'success');
+            loadReferences(); // 行が消えるため setButtonLoading の解除は不要（要素ごと消える）
+          },
+          onError: function () {
+            // callGas 側が汎用トーストを出す。ここではボタン状態だけ復旧
+            setButtonLoading(button, false);
+          }
+        });
+      }
+
+      // ============================================================
+      // T-19: テンプレート管理（一覧・追加・削除）
+      // ============================================================
+
+      /**
+       * テンプレートフォームの開閉を切り替える
+       *
+       * @param {boolean} open  true で開く
+       */
+      function toggleTemplateForm(open) {
+        var wrap = document.getElementById('templateFormWrap');
+        var btn  = document.getElementById('toggleTemplateFormBtn');
+        if (!wrap) return;
+
+        wrap.classList.toggle('open', open);
+
+        if (btn) {
+          btn.innerHTML = open
+            ? '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 3l10 10M13 3L3 13"/></svg>閉じる'
+            : '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 2v12M2 8h12"/></svg>テンプレートを追加';
+        }
+
+        if (open) {
+          var input = document.getElementById('fTemplateName');
+          if (input) input.focus();
+        } else {
+          clearTemplateFormError();
+        }
+      }
+
+      /** テンプレートフォームの両フィールドのエラー表示を消す */
+      function clearTemplateFormError() {
+        var nameField = document.getElementById('fieldTemplateName');
+        var defField  = document.getElementById('fieldTemplateDefinition');
+        if (nameField) nameField.classList.remove('has-error');
+        if (defField)  defField.classList.remove('has-error');
+      }
+
+      /**
+       * テンプレートフォームの指定フィールドにエラーを表示する
+       *
+       * @param {'name'|'definition'} which   'name' ならテンプレート名 / 'definition' なら構成定義
+       * @param {string} message              表示するメッセージ
+       */
+      function showTemplateFormError(which, message) {
+        var isName  = (which === 'name');
+        var fieldId = isName ? 'fieldTemplateName'       : 'fieldTemplateDefinition';
+        var errorId = isName ? 'fTemplateNameError'      : 'fTemplateDefinitionError';
+        var inputId = isName ? 'fTemplateName'           : 'fTemplateDefinition';
+
+        var errorEl = document.getElementById(errorId);
+        var fieldEl = document.getElementById(fieldId);
+        var inputEl = document.getElementById(inputId);
+        if (errorEl) errorEl.textContent = message;
+        if (fieldEl) fieldEl.classList.add('has-error');
+        if (inputEl) inputEl.focus();
+      }
+
+      /** テンプレートフォームの入力値をすべて空にする */
+      function resetTemplateForm() {
+        ['fTemplateName', 'fTemplateDefinition'].forEach(function (id) {
+          var el = document.getElementById(id);
+          if (el) el.value = '';
+        });
+        clearTemplateFormError();
+      }
+
+      /**
+       * テンプレート一覧テーブルを描画する
+       *
+       * デフォルト行（isDefault: true）:
+       *   - テンプレート名の前に「デフォルト」バッジを表示
+       *   - 削除ボタンは表示せず「—」を出す（案X UI無効化・サーバー側でも拒否する多層防御）
+       *
+       * @param {Array<Object>} rows  [{rowIndex, name, definition, isDefault}, ...]
+       */
+      function renderTemplates(rows) {
+        var tbody = document.getElementById('templateTableBody');
+        var chip  = document.getElementById('templateCount');
+        if (!tbody) return;
+
+        if (chip) chip.textContent = (rows ? rows.length : 0) + '件';
+
+        if (!rows || rows.length === 0) {
+          tbody.innerHTML =
+            '<tr><td class="empty-row" colspan="3">' +
+            'テンプレートが登録されていません。上のボタンから追加してください。' +
+            '</td></tr>';
+          return;
+        }
+
+        tbody.innerHTML = rows
+          .map(function (row) {
+            // テンプレート名セル: デフォルト行はバッジを付ける
+            var nameHtml = row.isDefault
+              ? '<span class="badge-default">デフォルト</span>' + escapeHtml(row.name)
+              : escapeHtml(row.name);
+
+            // 操作セル: デフォルト行は削除不可（案X 多層防御・UI側でも表示しない）
+            var actionHtml;
+            if (row.isDefault) {
+              actionHtml =
+                '<span class="cell-no-action" title="デフォルトテンプレートは削除できません">—</span>';
+            } else {
+              actionHtml =
+                '<button class="btn-danger js-delete-template" type="button" ' +
+                'data-row="' + escapeHtml(String(row.rowIndex)) + '" ' +
+                'data-name="' + escapeHtml(row.name) + '">' +
+                '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">' +
+                '<path d="M2 3h8M5 5v4M7 5v4M3 3l.5 7a1 1 0 001 1h3a1 1 0 001-1L9 3M4.5 3V2a1 1 0 011-1h1a1 1 0 011 1v1"/>' +
+                '</svg>削除</button>';
+            }
+
+            return (
+              '<tr data-row="' + escapeHtml(String(row.rowIndex)) + '">' +
+              '<td class="cell-tpl-name" title="' + escapeHtml(row.name) + '">' + nameHtml + '</td>' +
+              '<td class="cell-tpl-definition" title="' + escapeHtml(row.definition) + '">' +
+              escapeHtml(row.definition || '—') + '</td>' +
+              '<td class="col-action">' + actionHtml + '</td>' +
+              '</tr>'
+            );
+          })
+          .join('');
+      }
+
+      /** テンプレート一覧を取得して描画する */
+      function loadTemplates() {
+        var tbody = document.getElementById('templateTableBody');
+        if (tbody) {
+          tbody.innerHTML =
+            '<tr><td class="loading-row" colspan="3">' +
+            '<span class="spinner dark"></span>読み込み中...</td></tr>';
+        }
+
+        callGas('getTemplateList', [], {
+          onSuccess: function (data) {
+            if (!data) return;
+            renderTemplates(data.rows);
+          },
+          onError: function () {
+            if (tbody) {
+              tbody.innerHTML =
+                '<tr><td class="empty-row" colspan="3">' +
+                'データを取得できませんでした。更新ボタンで再試行してください。' +
+                '</td></tr>';
+            }
+          }
+        });
+      }
+
+      /**
+       * テンプレート追加フォームの送信処理
+       *
+       * silent: true にする理由：
+       *   サーバー側の必須/重複エラーはトーストではなく該当フィールドに表示したい。
+       *   callGas がデフォルトで出す汎用トーストを抑止し、onError で自前ハンドリングする。
+       *
+       * @param {HTMLElement} button  送信ボタン
+       */
+      function handleAddTemplate(button) {
+        var name       = (document.getElementById('fTemplateName')       || {}).value || '';
+        var definition = (document.getElementById('fTemplateDefinition') || {}).value || '';
+
+        // 画面側バリデーション（サーバー側でも同じ検証をしている）
+        if (!name.trim()) {
+          showTemplateFormError('name', 'テンプレート名を入力してください。');
+          return;
+        }
+        if (!definition.trim()) {
+          showTemplateFormError('definition', '構成定義を入力してください。');
+          return;
+        }
+        clearTemplateFormError();
+
+        setButtonLoading(button, true, '登録中...');
+
+        callGas('addTemplate', [{ name: name.trim(), definition: definition }], {
+          silent: true, // フィールドエラーで扱うため汎用トーストを抑止
+          onSuccess: function (result) {
+            setButtonLoading(button, false);
+            showToast('テンプレート「' + result.name + '」を登録しました。', 'success');
+            resetTemplateForm();
+            toggleTemplateForm(false);
+            loadTemplates();
+          },
+          onError: function (error) {
+            setButtonLoading(button, false);
+            var message = (error && error.message) ? error.message : String(error);
+            if (message.indexOf('同名のテンプレート') !== -1) {
+              showTemplateFormError('name', message);
+            } else if (message.indexOf('構成定義') !== -1) {
+              showTemplateFormError('definition', message);
+            } else if (message.indexOf('テンプレート名') !== -1) {
+              showTemplateFormError('name', message);
+            } else {
+              // 予期しない失敗（シート欠落など）は汎用トーストで通知
+              showToast('登録に失敗しました: ' + message, 'error');
+            }
+          }
+        });
+      }
+
+      /**
+       * テンプレートの削除ハンドラー（テーブルの削除ボタンから呼ぶ）
+       *
+       * @param {HTMLElement} button    クリックされた削除ボタン
+       * @param {number}      rowIndex  対象行番号（2以上）
+       * @param {string}      name      対象テンプレート名（確認ダイアログとログ用）
+       */
+      function handleDeleteTemplate(button, rowIndex, name) {
+        var ok = window.confirm(
+          'テンプレート「' + name + '」を削除します。\n\n' +
+          'このテンプレートを使っているキーワードは、次回の生成時に自動でデフォルトへ切り替わります。\n' +
+          '削除してよろしいですか？'
+        );
+        if (!ok) return;
+
+        setButtonLoading(button, true, '削除中...');
+
+        callGas('deleteTemplate', [rowIndex], {
+          onSuccess: function (result) {
+            showToast('テンプレート「' + result.name + '」を削除しました。', 'success');
+            loadTemplates(); // 行が消えるため setButtonLoading の解除は不要（要素ごと消える）
+          },
+          onError: function () {
+            // callGas 側が汎用トーストを出す。ここではボタン状態だけ復旧
+            setButtonLoading(button, false);
+          }
+        });
+      }
+
+      // ============================================================
+      // T-29: 記事一覧（ライブラリ形式カードグリッド）
+      // ============================================================
+    
+      /**
+       * 記事一覧ビューを描画する
+       *
+       * 表示条件: ステータスが「完了」または「投稿済み」の行のみ
+       * データ取得: getKeywordList() の結果をクライアント側でフィルタリングする
+       *             （専用APIが不要 + DRYの維持）
+       *
+       * 空状態: 該当件数が0件の場合は .articles-empty を表示する
+       */
+      function renderArticlesView() {
+        // ローディング表示を出す（前回の描画を消す）
+        var grid = document.getElementById('articleGrid');
+        var emptyState = document.getElementById('articlesEmpty');
+        if (grid) {
+          grid.innerHTML =
+            '<div class="article-loading" id="articleLoading">' +
+            '<span class="spinner dark"></span>読み込み中...</div>';
+        }
+        if (emptyState) emptyState.classList.remove('show');
+    
+        callGas('getKeywordList', [], {
+          onSuccess: function (data) {
+            if (!grid) return;
+    
+            var rows = (data && data.rows) ? data.rows : [];
+    
+            // 完了・投稿済みのみフィルタリングする
+            var articles = rows.filter(function (row) {
+              return row.status === '完了' || row.status === '投稿済み';
+            });
+    
+            // 更新日時の新しい順に並べる（記事一覧はライブラリとして最新が上に来るとよい）
+            articles.sort(function (a, b) {
+              if (!a.updatedAt && !b.updatedAt) return 0;
+              if (!a.updatedAt) return 1;
+              if (!b.updatedAt) return -1;
+              return a.updatedAt < b.updatedAt ? 1 : -1;
+            });
+    
+            // ローディング表示を消す
+            grid.innerHTML = '';
+    
+            if (articles.length === 0) {
+              // 空状態を表示する
+              if (emptyState) emptyState.classList.add('show');
+              return;
+            }
+    
+            // 各記事のカードを DOM で組み立てる
+            // innerHTML への直挿入は XSS リスクのため、createElement + textContent を使う
+            articles.forEach(function (row) {
+              var card = buildArticleCard(row);
+              grid.appendChild(card);
+            });
+          },
+          onError: function () {
+            if (grid) {
+              grid.innerHTML =
+                '<div class="article-loading">' +
+                'データを取得できませんでした。更新ボタンで再試行してください。' +
+                '</div>';
+            }
+          }
+        });
+      }
+    
+      /**
+       * 記事カードの DOM 要素を組み立てて返す
+       *
+       * innerHTML を使わず createElement + textContent で組み立てる理由:
+       *   ユーザー入力（キーワード・タイトル）を innerHTML へ直挿入すると
+       *   XSS（クロスサイトスクリプティング）が発生する可能性があるため。
+       *
+       * @param {Object} row  { keyword, subKeyword, status, title, updatedAt, wpUrl }
+       * @returns {HTMLElement} .article-card 要素
+       */
+      function buildArticleCard(row) {
+        var card = document.createElement('div');
+        card.className = 'article-card';
+    
+        // ── カードヘッダー（バッジ + 日時） ──
+        var head = document.createElement('div');
+        head.className = 'article-card-head';
+    
+        // バッジ（innerHTML は escapeHtml 済みの安全な文字列のみ使用する）
+        var badgeWrap = document.createElement('span');
+        badgeWrap.innerHTML = buildBadge(row.status);
+        head.appendChild(badgeWrap);
+    
+        // 生成日時
+        if (row.updatedAt) {
+          var date = document.createElement('span');
+          date.className = 'article-card-date';
+          date.textContent = row.updatedAt;
+          head.appendChild(date);
+        }
+    
+        card.appendChild(head);
+    
+        // ── タイトル ──
+        // タイトルがあればタイトル、なければキーワードを見出しとして使う
+        var titleEl = document.createElement('div');
+        titleEl.className = 'article-card-title';
+        titleEl.textContent = row.title || row.keyword || '（タイトル未取得）';
+        card.appendChild(titleEl);
+    
+        // ── キーワード（タイトルがある場合のみ補助的に表示） ──
+        if (row.title && row.keyword) {
+          var kwEl = document.createElement('div');
+          kwEl.className = 'article-card-keyword';
+          kwEl.textContent = row.keyword;
+          card.appendChild(kwEl);
+        }
+    
+        // ── サブキーワード（あれば表示、なければスキップ） ──
+        if (row.subKeyword) {
+          var subEl = document.createElement('div');
+          subEl.className = 'article-card-sub';
+          subEl.textContent = row.subKeyword;
+          card.appendChild(subEl);
+        }
+
+        // ── メタディスクリプション（T-17: あれば2行省略表示、なければ要素追加しない） ──
+        //     旧データ（メタ生成前の記事）や Claude が生成失敗した行は空文字で来る
+        //     XSS対策として textContent を使用（innerHTML 直挿入は禁止）
+        if (row.metaDescription) {
+          var metaEl = document.createElement('div');
+          metaEl.className = 'article-card-meta';
+          metaEl.textContent = row.metaDescription;
+          card.appendChild(metaEl);
+        }
+
+        // ── WordPressリンク ──
+        if (row.wpUrl) {
+          var link = document.createElement('a');
+          link.className = 'article-card-link';
+          // セキュリティ: href は属性に直接セット（innerHTML 経由はしない）
+          link.href = row.wpUrl;
+          // target="_blank" + rel="noopener noreferrer" で tabnabbing を防ぐ
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          // SVGアイコン（外部リンクアイコン）
+          link.innerHTML =
+            '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">' +
+            '<path d="M5 2H2a1 1 0 00-1 1v7a1 1 0 001 1h7a1 1 0 001-1V7"/>' +
+            '<path d="M8 1h3v3M11 1L5.5 6.5"/>' +
+            '</svg>';
+          // リンクテキストは textNode で追加（innerHTML の途中に挿入しない）
+          link.appendChild(document.createTextNode('WordPressで開く'));
+          card.appendChild(link);
+        } else {
+          var noLink = document.createElement('div');
+          noLink.className = 'article-card-no-link';
+          noLink.textContent = '下書きURLなし';
+          card.appendChild(noLink);
+        }
+    
+        return card;
+      }
+    
+      // ============================================================
+      // T-30: 生成履歴（全件テーブル）
+      // ============================================================
+    
+      /**
+       * 生成履歴ビューを描画する
+       *
+       * 表示条件: ステータスに値がある全行（未処理・エラーも含む）
+       * ソート: 更新日時の新しい順（更新日時なしは末尾）
+       * 件数上限: 100件（それ以上は切り捨て・画面に件数表示で補足）
+       */
+      function renderHistoryView() {
+        var tbody = document.getElementById('historyAllTableBody');
+        var chip  = document.getElementById('historyAllCount');
+        if (tbody) {
+          tbody.innerHTML =
+            '<tr><td class="loading-row" colspan="4">' +
+            '<span class="spinner dark"></span>読み込み中...</td></tr>';
+        }
+        if (chip) chip.textContent = '—';
+    
+        callGas('getKeywordList', [], {
+          onSuccess: function (data) {
+            if (!tbody) return;
+    
+            var rows = (data && data.rows) ? data.rows : [];
+    
+            // 更新日時の新しい順に並べる
+            rows.sort(function (a, b) {
+              if (!a.updatedAt && !b.updatedAt) return 0;
+              if (!a.updatedAt) return 1;
+              if (!b.updatedAt) return -1;
+              return a.updatedAt < b.updatedAt ? 1 : -1;
+            });
+    
+            // 上限100件に切り捨てる（それ以上はスクロールが深くなりすぎるため）
+            var LIMIT = 100;
+            var total = rows.length;
+            var displayed = rows.slice(0, LIMIT);
+    
+            // 件数チップを更新する
+            if (chip) {
+              chip.textContent = total > LIMIT
+                ? LIMIT + '件表示（全' + total + '件）'
+                : total + '件';
+            }
+    
+            if (displayed.length === 0) {
+              tbody.innerHTML =
+                '<tr><td class="empty-row" colspan="4">履歴がありません。</td></tr>';
+              return;
+            }
+    
+            // テーブル行を組み立てる（textContent / createElement で XSS を防ぐ）
+            tbody.innerHTML = '';
+            displayed.forEach(function (row) {
+              var tr = document.createElement('tr');
+    
+              // 更新日時列
+              var tdDate = document.createElement('td');
+              tdDate.className = 'col-date';
+              tdDate.textContent = row.updatedAt || '—';
+              tr.appendChild(tdDate);
+    
+              // タイトル/キーワード列（タイトルがあればタイトル優先）
+              var tdTitle = document.createElement('td');
+              tdTitle.className = 'cell-title';
+              var displayText = row.title || row.keyword || '（キーワード未入力）';
+              tdTitle.textContent = displayText;
+              tdTitle.title = displayText; // ツールチップで全文を見せる
+              tr.appendChild(tdTitle);
+    
+              // ステータスバッジ列
+              var tdStatus = document.createElement('td');
+              tdStatus.innerHTML = buildBadge(row.status);
+              tr.appendChild(tdStatus);
+    
+              // WP URLリンク列
+              var tdLink = document.createElement('td');
+              tdLink.className = 'col-link';
+              if (row.wpUrl) {
+                var a = document.createElement('a');
+                a.className = 'wp-link';
+                a.href = row.wpUrl;
+                a.target = '_blank';
+                a.rel = 'noopener noreferrer';
+                a.textContent = '下書きを開く';
+                tdLink.appendChild(a);
+              } else {
+                var dash = document.createElement('span');
+                dash.className = 'cell-note';
+                dash.textContent = '—';
+                tdLink.appendChild(dash);
+              }
+              tr.appendChild(tdLink);
+    
+              tbody.appendChild(tr);
+            });
+          },
+          onError: function () {
+            if (tbody) {
+              tbody.innerHTML =
+                '<tr><td class="empty-row" colspan="4">' +
+                'データを取得できませんでした。更新ボタンで再試行してください。' +
+                '</td></tr>';
+            }
+          }
+        });
+      }
+    
+      // ============================================================
+      // T-31: 設定画面
+      // ============================================================
+    
+      /**
+       * 設定画面を初期化して描画する
+       *
+       * 処理の流れ:
+       *   1. ローディング表示
+       *   2. getSettings() でプロパティ情報取得（APIキーはマスク済み）
+       *   3. 各プロパティ値を画面に反映
+       *   4. モデルプルダウンを現在値に合わせてセット + 変更検知イベント登録
+       *   5. ローディング非表示 → プロパティ行表示
+       */
+      function renderSettingsView() {
+        var loadingEl = document.getElementById('settingsLoading');
+        var rowsEl    = document.getElementById('settingsRows');
+    
+        // アラートをリセットする
+        hideSettingsAlerts();
+    
+        // ローディング表示
+        if (loadingEl) loadingEl.style.display = 'flex';
+        if (rowsEl)    rowsEl.classList.remove('show');
+    
+        callGas('getSettings', [], {
+          onSuccess: function (settings) {
+            if (!settings) return;
+    
+            // ── CLAUDE_API_KEY ──
+            var apiKeyEl = document.getElementById('settingsClaudeApiKey');
+            if (apiKeyEl) {
+              if (settings.claudeApiKeyMasked) {
+                apiKeyEl.textContent = settings.claudeApiKeyMasked;
+                apiKeyEl.classList.remove('is-unset');
+              } else {
+                apiKeyEl.textContent = '未設定';
+                apiKeyEl.classList.add('is-unset');
+              }
+            }
+    
+            // ── CLAUDE_MODEL（プルダウン） ──
+            var modelSelect = document.getElementById('settingsModelSelect');
+            if (modelSelect && settings.claudeModel) {
+              modelSelect.value = settings.claudeModel;
+              // 現在値を記録しておき「変更されたか」の判定に使う
+              originalModel = settings.claudeModel;
+            }
+    
+            // ── WP_BASE_URL ──
+            var wpUrlEl = document.getElementById('settingsWpBaseUrl');
+            if (wpUrlEl) {
+              if (settings.wpBaseUrl) {
+                wpUrlEl.textContent = settings.wpBaseUrl;
+                wpUrlEl.classList.remove('is-unset');
+              } else {
+                wpUrlEl.textContent = '未設定';
+                wpUrlEl.classList.add('is-unset');
+              }
+            }
+    
+            // ── WP_API_KEY ──
+            var wpKeyEl = document.getElementById('settingsWpApiKey');
+            if (wpKeyEl) {
+              if (settings.wpApiKeyMasked) {
+                wpKeyEl.textContent = settings.wpApiKeyMasked;
+                wpKeyEl.classList.remove('is-unset');
+              } else {
+                wpKeyEl.textContent = '未設定';
+                wpKeyEl.classList.add('is-unset');
+              }
+            }
+    
+            // ローディングを非表示にしてプロパティ行を表示する
+            if (loadingEl) loadingEl.style.display = 'none';
+            if (rowsEl)    rowsEl.classList.add('show');
+          },
+          onError: function () {
+            if (loadingEl) loadingEl.style.display = 'none';
+            showSettingsAlert('error', '設定の読み込みに失敗しました。ページを再読み込みしてください。');
+          }
+        });
+      }
+    
+      /**
+       * 設定画面のアラートをすべて非表示にする（新しい操作の前にリセットする）
+       */
+      function hideSettingsAlerts() {
+        var successEl = document.getElementById('settingsAlertSuccess');
+        var errorEl   = document.getElementById('settingsAlertError');
+        if (successEl) successEl.classList.remove('show');
+        if (errorEl)   errorEl.classList.remove('show');
+      }
+    
+      /**
+       * 設定画面のアラートを表示する
+       *
+       * @param {string} type     'success' | 'error'
+       * @param {string} message  表示するメッセージ
+       */
+      function showSettingsAlert(type, message) {
+        if (type === 'success') {
+          var el = document.getElementById('settingsAlertSuccess');
+          var textEl = document.getElementById('settingsAlertSuccessText');
+          if (textEl) textEl.textContent = message;
+          if (el) el.classList.add('show');
+        } else {
+          var errorEl = document.getElementById('settingsAlertError');
+          var errorTextEl = document.getElementById('settingsAlertErrorText');
+          if (errorTextEl) errorTextEl.textContent = message;
+          if (errorEl) errorEl.classList.add('show');
+        }
+      }
+    
+      /**
+       * モデル保存ボタンの押下処理
+       *
+       * updateClaudeModel() はサーバー側で許可リスト検証を行うため、
+       * クライアント側は値の受け渡しに徹する（バリデーション二重化はしない）
+       *
+       * @param {HTMLElement} button  「保存」ボタン要素
+       */
+      function handleModelSave(button) {
+        var modelSelect = document.getElementById('settingsModelSelect');
+        if (!modelSelect) return;
+    
+        var newModel = modelSelect.value;
+        hideSettingsAlerts();
+        setButtonLoading(button, true, '保存中...');
+    
+        callGas('updateClaudeModel', [newModel], {
+          onSuccess: function (result) {
+            setButtonLoading(button, false);
+            // 保存成功後: 元の値を更新して「保存」ボタンを再び disabled にする
+            originalModel = result && result.model ? result.model : newModel;
+            button.disabled = true;
+            showSettingsAlert('success', 'モデルを ' + escapeHtml(originalModel) + ' に更新しました。');
+          },
+          onError: function () {
+            // エラートーストは callGas 側で表示済み
+            setButtonLoading(button, false);
+          }
+        });
+      }
+    
+      /**
+       * 設定確認ボタンの押下処理
+       * checkProperties() でプロパティの存在確認を行う
+       *
+       * @param {HTMLElement} button  「設定確認」ボタン要素
+       */
+      function handleSettingsCheck(button) {
+        hideSettingsAlerts();
+        setButtonLoading(button, true, '確認中...');
+    
+        callGas('checkProperties', [], {
+          onSuccess: function () {
+            setButtonLoading(button, false);
+            showSettingsAlert('success', 'すべてのプロパティが正常に設定されています。');
+            showToast('設定確認: すべてのプロパティが正常です。', 'success');
+          },
+          onError: function (error) {
+            setButtonLoading(button, false);
+            var message = (error && error.message) ? error.message : '設定確認に失敗しました。';
+            showSettingsAlert('error', message);
+            // callGas が自動でエラートーストを出すため、ここでは showToast を呼ばない
+          }
+        });
+      }
+    
+      // ============================================================
+      // ビュー切替（SPA）
+      // ============================================================
+    
+      /**
+       * 指定したビューへ切り替える
+       * サーバーへの往復は発生させず、DOMの表示切替のみで完結する
+       *
+       * @param {string} viewId  'dashboard' | 'keywords' | 'articles' | 'history' | 'settings'
+       */
+      function switchView(viewId) {
+        if (!VIEW_TITLES[viewId]) return;
+    
+        // すべてのビューを非表示にしてから対象だけ表示する
+        var views = document.querySelectorAll('.view');
+        for (var i = 0; i < views.length; i++) {
+          views[i].classList.remove('active');
+        }
+        var target = document.getElementById('view-' + viewId);
+        if (target) target.classList.add('active');
+    
+        // サイドバー・ボトムナビのアクティブ表示を合わせる
+        var navItems = document.querySelectorAll('.nav-item, .bottom-nav-item');
+        for (var j = 0; j < navItems.length; j++) {
+          navItems[j].classList.toggle(
+            'active',
+            navItems[j].getAttribute('data-view') === viewId
+          );
+        }
+    
+        // ヘッダーのタイトルを差し替える
+        var headerTitle = document.getElementById('headerTitle');
+        if (headerTitle) headerTitle.textContent = VIEW_TITLES[viewId];
+    
+        // モバイルではビュー切替と同時にサイドバーを閉じる
+        closeSidebar();
+    
+        // 画面上部へ戻す（長いテーブルから切り替えたときのため）
+        window.scrollTo(0, 0);
+    
+        // ── ビューごとのデータ読み込みフック ──
+        // ビューを開くたびに最新データを取得する
+        // （スプレッドシート側で直接編集された内容も反映するため）
+        if (viewId === 'keywords') {
+          loadKeywords();
+        } else if (viewId === 'references') {
+          // T-18: 参考記事管理を描画する
+          loadReferences();
+        } else if (viewId === 'templates') {
+          // T-19: テンプレート管理を描画する
+          loadTemplates();
+        } else if (viewId === 'articles') {
+          // T-29: 記事一覧を描画する
+          renderArticlesView();
+        } else if (viewId === 'history') {
+          // T-30: 生成履歴を描画する
+          renderHistoryView();
+        } else if (viewId === 'settings') {
+          // T-31: 設定画面を描画する
+          renderSettingsView();
+        }
+      }
+    
+      // ============================================================
+      // サイドバー開閉（モバイル）
+      // ============================================================
+    
+      function openSidebar() {
+        var sidebar = document.getElementById('sidebar');
+        var overlay = document.getElementById('overlay');
+        if (sidebar) sidebar.classList.add('open');
+        if (overlay) overlay.classList.add('open');
+      }
+    
+      function closeSidebar() {
+        var sidebar = document.getElementById('sidebar');
+        var overlay = document.getElementById('overlay');
+        if (sidebar) sidebar.classList.remove('open');
+        if (overlay) overlay.classList.remove('open');
+      }
+    
+      // ============================================================
+      // イベント登録
+      // ============================================================
+    
+      function bindEvents() {
+        // data-view を持つ要素はすべてビュー切替のトリガーにする
+        // （サイドバー・ボトムナビ・カード内ボタンを1箇所で扱う）
+        document.addEventListener('click', function (event) {
+          var trigger = event.target.closest('[data-view]');
+          if (!trigger) return;
+          event.preventDefault();
+          switchView(trigger.getAttribute('data-view'));
+        });
+    
+        var hamburger = document.getElementById('hamburger');
+        if (hamburger) hamburger.addEventListener('click', openSidebar);
+    
+        var overlay = document.getElementById('overlay');
+        if (overlay) overlay.addEventListener('click', closeSidebar);
+    
+        // クイックアクション「新しい記事を生成」
+        var quickBtn = document.getElementById('quickGenerateBtn');
+        if (quickBtn) {
+          quickBtn.addEventListener('click', function () {
+            handleQuickGenerate(quickBtn);
+          });
+        }
+    
+        // ヘッダーの更新ボタン
+        var refreshBtn = document.getElementById('refreshBtn');
+        if (refreshBtn) {
+          refreshBtn.addEventListener('click', function () {
+            // 現在表示中のビューを判定して適切に更新する
+            var activeView = null;
+            var views = document.querySelectorAll('.view.active');
+            if (views.length > 0) {
+              activeView = views[0].id.replace('view-', '');
+            }
+    
+            loadDashboard();
+            loadConnectionStatus();
+    
+            if (activeView === 'keywords') {
+              loadKeywords();
+            } else if (activeView === 'references') {
+              loadReferences();
+            } else if (activeView === 'templates') {
+              loadTemplates();
+            } else if (activeView === 'articles') {
+              renderArticlesView();
+            } else if (activeView === 'history') {
+              renderHistoryView();
+            } else if (activeView === 'settings') {
+              renderSettingsView();
+            }
+    
+            showToast('最新の状態に更新しました。', 'info');
+          });
+        }
+    
+        // ── T-15: キーワード一覧 ──
+    
+        // 追加フォームの開閉
+        var toggleFormBtn = document.getElementById('toggleFormBtn');
+        if (toggleFormBtn) {
+          toggleFormBtn.addEventListener('click', function () {
+            var wrap = document.getElementById('keywordFormWrap');
+            toggleKeywordForm(!(wrap && wrap.classList.contains('open')));
+          });
+        }
+    
+        var cancelFormBtn = document.getElementById('cancelFormBtn');
+        if (cancelFormBtn) {
+          cancelFormBtn.addEventListener('click', function () {
+            resetKeywordForm();
+            toggleKeywordForm(false);
+          });
+        }
+    
+        // 追加フォームの送信
+        // submitイベントで受けることで、Enterキーでの送信にも対応する
+        var keywordForm = document.getElementById('keywordForm');
+        if (keywordForm) {
+          keywordForm.addEventListener('submit', function (event) {
+            event.preventDefault();
+            handleAddKeyword(document.getElementById('submitKeywordBtn'));
+          });
+        }
+    
+        // 入力を始めたらエラー表示を消す
+        var keywordInput = document.getElementById('fKeyword');
+        if (keywordInput) {
+          keywordInput.addEventListener('input', clearKeywordFormError);
+        }
+    
+        // 行ごとの「生成する」ボタン
+        // 行はJSで描画し直されるため、個別ではなく親要素へのイベント委譲で受ける
+        //
+        // T-23追加: 900px以下ではカード（#keywordCardList）が表示される。
+        // 委譲先が tbody だけだとカード内のボタン・ドロップダウンが一切反応しないため、
+        // 両方のコンテナに同じハンドラを登録する（ハンドラ本体は共用）
+        [
+          document.getElementById('keywordTableBody'),
+          document.getElementById('keywordCardList')
+        ].forEach(function (container) {
+          if (!container) return;
+
+          container.addEventListener('click', function (event) {
+            var button = event.target.closest('.js-generate-row');
+            if (!button || button.disabled) return;
+            handleRowGenerate(
+              button,
+              Number(button.getAttribute('data-row')),
+              button.getAttribute('data-keyword')
+            );
+          });
+
+          // T-20: 行ごとドロップダウンの変更検知（change イベントを委譲）
+          container.addEventListener('change', function (event) {
+            var target = event.target;
+            if (!target || target.tagName !== 'SELECT') return;
+            if (target.classList.contains('js-row-reference-select')) {
+              handleReferenceSelectChange(target);
+            } else if (target.classList.contains('js-row-template-select')) {
+              handleTemplateSelectChange(target);
+            }
+          });
+        });
+    
+        // ── T-18: 参考記事管理 ──
+
+        // 追加フォームの開閉
+        var toggleReferenceFormBtn = document.getElementById('toggleReferenceFormBtn');
+        if (toggleReferenceFormBtn) {
+          toggleReferenceFormBtn.addEventListener('click', function () {
+            var wrap = document.getElementById('referenceFormWrap');
+            toggleReferenceForm(!(wrap && wrap.classList.contains('open')));
+          });
+        }
+
+        var cancelReferenceFormBtn = document.getElementById('cancelReferenceFormBtn');
+        if (cancelReferenceFormBtn) {
+          cancelReferenceFormBtn.addEventListener('click', function () {
+            resetReferenceForm();
+            toggleReferenceForm(false);
+          });
+        }
+
+        // 追加フォームの送信（Enterキー送信にも対応するため submit イベントで受ける）
+        var referenceForm = document.getElementById('referenceForm');
+        if (referenceForm) {
+          referenceForm.addEventListener('submit', function (event) {
+            event.preventDefault();
+            handleAddReference(document.getElementById('submitReferenceBtn'));
+          });
+        }
+
+        // 入力を始めたらエラー表示を消す
+        var refNameInput    = document.getElementById('fReferenceName');
+        var refContentInput = document.getElementById('fReferenceContent');
+        if (refNameInput)    refNameInput.addEventListener('input', clearReferenceFormError);
+        if (refContentInput) refContentInput.addEventListener('input', clearReferenceFormError);
+
+        // 行ごとの削除ボタン（イベント委譲・行はJSで描画し直されるため親で受ける）
+        var referenceTableBody = document.getElementById('referenceTableBody');
+        if (referenceTableBody) {
+          referenceTableBody.addEventListener('click', function (event) {
+            var button = event.target.closest('.js-delete-reference');
+            if (!button || button.disabled) return;
+            handleDeleteReference(
+              button,
+              Number(button.getAttribute('data-row')),
+              button.getAttribute('data-name')
+            );
+          });
+        }
+
+        // ── T-19: テンプレート管理 ──
+
+        // 追加フォームの開閉
+        var toggleTemplateFormBtn = document.getElementById('toggleTemplateFormBtn');
+        if (toggleTemplateFormBtn) {
+          toggleTemplateFormBtn.addEventListener('click', function () {
+            var wrap = document.getElementById('templateFormWrap');
+            toggleTemplateForm(!(wrap && wrap.classList.contains('open')));
+          });
+        }
+
+        var cancelTemplateFormBtn = document.getElementById('cancelTemplateFormBtn');
+        if (cancelTemplateFormBtn) {
+          cancelTemplateFormBtn.addEventListener('click', function () {
+            resetTemplateForm();
+            toggleTemplateForm(false);
+          });
+        }
+
+        // 追加フォームの送信（Enterキー送信にも対応するため submit イベントで受ける）
+        var templateForm = document.getElementById('templateForm');
+        if (templateForm) {
+          templateForm.addEventListener('submit', function (event) {
+            event.preventDefault();
+            handleAddTemplate(document.getElementById('submitTemplateBtn'));
+          });
+        }
+
+        // 入力を始めたらエラー表示を消す
+        var tplNameInput       = document.getElementById('fTemplateName');
+        var tplDefinitionInput = document.getElementById('fTemplateDefinition');
+        if (tplNameInput)       tplNameInput.addEventListener('input', clearTemplateFormError);
+        if (tplDefinitionInput) tplDefinitionInput.addEventListener('input', clearTemplateFormError);
+
+        // 行ごとの削除ボタン（イベント委譲・行はJSで描画し直されるため親で受ける）
+        var templateTableBody = document.getElementById('templateTableBody');
+        if (templateTableBody) {
+          templateTableBody.addEventListener('click', function (event) {
+            var button = event.target.closest('.js-delete-template');
+            if (!button || button.disabled) return;
+            handleDeleteTemplate(
+              button,
+              Number(button.getAttribute('data-row')),
+              button.getAttribute('data-name')
+            );
+          });
+        }
+
+        // ── T-31: 設定画面 ──
+    
+        // モデルプルダウンの変更検知（変更があれば「保存」ボタンを有効化する）
+        var modelSelect = document.getElementById('settingsModelSelect');
+        var modelSaveBtn = document.getElementById('settingsModelSaveBtn');
+        if (modelSelect && modelSaveBtn) {
+          modelSelect.addEventListener('change', function () {
+            // 現在値と変更後の値が違う場合のみ保存ボタンを有効化する
+            // （同じ値に戻した場合は保存不要のため disabled に戻す）
+            modelSaveBtn.disabled = (modelSelect.value === originalModel);
+          });
+    
+          modelSaveBtn.addEventListener('click', function () {
+            if (!modelSaveBtn.disabled) {
+              handleModelSave(modelSaveBtn);
+            }
+          });
+        }
+    
+        // 設定確認ボタン
+        var settingsCheckBtn = document.getElementById('settingsCheckBtn');
+        if (settingsCheckBtn) {
+          settingsCheckBtn.addEventListener('click', function () {
+            handleSettingsCheck(settingsCheckBtn);
+          });
+        }
+      }
+    
+      // ============================================================
+      // 起動
+      // ============================================================
+    
+      document.addEventListener('DOMContentLoaded', function () {
+        bindEvents();
+        loadDashboard();
+        loadConnectionStatus();
+      });
+    
+      // 他のモジュールや将来の拡張から参照できるように公開する
+      window.App = {
+        callGas: callGas,
+        switchView: switchView,
+        showToast: showToast,
+        setButtonLoading: setButtonLoading,
+        renderCounts: renderCounts,
+        renderHistory: renderHistory,
+        renderApiStatus: renderApiStatus,
+        loadDashboard: loadDashboard,
+        loadKeywords: loadKeywords,
+        renderKeywords: renderKeywords,
+        toggleKeywordForm: toggleKeywordForm,
+        escapeHtml: escapeHtml,
+        buildBadge: buildBadge,
+        // T-29〜T-31 で追加した関数
+        renderArticlesView: renderArticlesView,
+        renderHistoryView:  renderHistoryView,
+        renderSettingsView: renderSettingsView,
+        // T-18 で追加した関数
+        loadReferences:      loadReferences,
+        renderReferences:    renderReferences,
+        toggleReferenceForm: toggleReferenceForm,
+        // T-19 で追加した関数
+        loadTemplates:      loadTemplates,
+        renderTemplates:    renderTemplates,
+        toggleTemplateForm: toggleTemplateForm
+      };
+    })();
+    </script>
+    
